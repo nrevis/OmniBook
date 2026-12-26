@@ -1,0 +1,56 @@
+#!/bin/bash
+# Works from the unzipped release, without a developer toolchain.
+set -Eeuo pipefail
+cd "$(dirname "$0")"
+app="Omni Book.app"
+dest="$HOME/Applications/$app"
+exe=Contents/MacOS/omni-book-desktop
+bundle_id="org.nrevis.omni-book.desktop"
+check() {
+    [[ -d "$1" && ! -L "$1" && -x "$1/$exe" && -x "$1/Contents/Resources/runtime/bin/python3" ]]
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist")" == "$bundle_id" ]]
+    codesign --verify --strict "$1"
+    "$1/$exe" --version
+    "$1/Contents/Resources/runtime/bin/python3" -I -B -c 'from PIL import Image; import rarfile,pypdfium2'
+}
+check "$app"
+if [[ "${1:-}" == "--check" ]]; then exit 0; fi
+if [[ -e "$dest" || -L "$dest" ]]; then
+    if [[ -L "$dest" || ! -d "$dest" || "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$dest/Contents/Info.plist")" != "$bundle_id" ]]; then
+        echo "В папке программ найден другой объект с тем же именем. Установка остановлена."
+        exit 1
+    fi
+    if pgrep -x omni-book-desktop >/dev/null || /usr/sbin/lsof -t "$dest/$exe" >/dev/null 2>&1; then
+        echo "Закройте окно Omni Book и повторите установку."
+        exit 1
+    fi
+fi
+mkdir -p "$HOME/Applications"
+stage=$(mktemp -d "$HOME/Applications/.omni-book.XXXXXXXX")
+ditto "$app" "$stage/$app"
+check "$stage/$app"
+cmp "$app/$exe" "$stage/$app/$exe"
+backup=""
+if [[ -e "$dest" ]]; then
+    base="$HOME/.local/share/omni-book/backups"
+    mkdir -p "$base"
+    backup=$(mktemp -d "$base/$(date +%Y%m%d-%H%M%S).XXXXXX")
+    mv "$dest" "$backup/$app"
+    echo "Предыдущая версия — $backup/$app"
+fi
+rollback() {
+    if [[ -d "$dest" ]]; then mv "$dest" "$stage/rejected.app"; fi
+    if [[ -n "$backup" ]]; then mv "$backup/$app" "$dest"; fi
+    echo "Не удалось завершить установку. Проверьте папку $stage"
+    exit 1
+}
+if ! mv "$stage/$app" "$dest"; then
+    if [[ -n "$backup" && ! -e "$dest" ]]; then mv "$backup/$app" "$dest"; fi
+    exit 1
+fi
+trap rollback ERR
+check "$dest"
+cmp "$app/$exe" "$dest/$exe"
+trap - ERR
+rmdir "$stage"
+echo "Установлено — $dest"

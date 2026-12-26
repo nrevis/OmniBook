@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+ <linearGradient id="bg" x2="0.35" y2="1"><stop stop-color="#9171ed"/><stop offset="1" stop-color="#392877"/></linearGradient>
+ <linearGradient id="paper" x2="1" y2=".1"><stop stop-color="#fffaf4"/><stop offset=".76" stop-color="#f2edfc"/><stop offset="1" stop-color="#c5b7f4"/></linearGradient>
+</defs>
+<rect x="101" y="106" width="822" height="828" rx="200" fill="#140b3717"/>
+<rect x="103" y="93" width="818" height="825" rx="196" fill="url(#bg)" stroke="#6547b4" stroke-width="4"/>
+<path d="M512 424Q392 332 199 366V724Q348 695 512 774Q676 695 825 724V366Q632 332 512 424" fill="#2d1f6b"/>
+<path d="M512 400Q392 308 199 342V700Q348 671 512 750Q676 671 825 700V342Q632 308 512 400" fill="#b9a2ff"/>
+<path id="page" d="M501 375Q400 284 244 299V655Q400 643 501 725Z" fill="url(#paper)"/>
+<use href="#page" transform="translate(1024 0) scale(-1 1)"/>
+<path d="M619 268Q653 254 698 251V469L659 448L619 496Z" fill="#ffa25c"/>
+<path d="M354 245Q360 201 398 197Q359 193 354 151Q349 193 310 197Q349 201 354 245" fill="#ffdfaa"/>
+</svg>
