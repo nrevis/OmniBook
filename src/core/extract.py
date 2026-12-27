@@ -243,13 +243,43 @@ def epub(path):
 
 
 def pdf(path):
-    if sys.platform == "win32":
-        # Desktop reads the pages graphically, without spawning Poppler.
+    # The desktop packages ship PDFium on both platforms. Keep Poppler
+    # available to terminal installations that use the system interpreter.
+    try:
         import pypdfium2 as pdfium
+    except ImportError:
+        pdfium = None
+    if pdfium:
         with pdfium.PdfDocument(str(path)) as doc:
             metadata = doc.get_metadata_dict()
             for field in ("Title", "Author"):
                 info[field.lower()] = (metadata.get(field) or "")[:300]
+            if action != "text":
+                return
+            if len(doc) > 5000:
+                raise ValueError("Для текстового режима поддерживается до 5000 страниц PDF")
+            has_text = False
+            total = 0
+            for i, page in enumerate(doc):
+                try:
+                    layer = page.get_textpage()
+                    try:
+                        if layer.count_chars() > 2000000:
+                            raise ValueError("Слишком много текста на странице PDF")
+                        text = layer.get_text_bounded().replace("\r\n", "\n").replace("\r", "\n")
+                    finally:
+                        layer.close()
+                finally:
+                    page.close()
+                total += len(text.encode("utf-8"))
+                if total > 32 * MiB:
+                    raise ValueError("Текстовый слой PDF больше 32 МБ")
+                emit("Страница " + str(i + 1), True)
+                has_text |= bool(text.strip())
+                for para in re.split(r"\n[ \t]*\n", text):
+                    emit(para)
+            if not has_text:
+                raise ValueError("В PDF нет текстового слоя. Для сканов требуется распознавание текста")
         return
     if action == "info":
         cmd = shutil.which("pdfinfo") or "/opt/homebrew/bin/pdfinfo"

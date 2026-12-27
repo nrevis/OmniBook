@@ -42,6 +42,18 @@ pub fn serve(media: &Media, r: &Request<Vec<u8>>) -> Reply {
         "/" | "" => return resource("text/html; charset=utf-8", include_bytes!("index.html")),
         "/style.css" => return resource("text/css; charset=utf-8", include_bytes!("style.css")),
         "/app.js" => return resource("text/javascript; charset=utf-8", include_bytes!("app.js")),
+        "/reader-tools.js" => {
+            return resource(
+                "text/javascript; charset=utf-8",
+                include_bytes!("reader-tools.js"),
+            )
+        }
+        "/reader-tools.css" => {
+            return resource(
+                "text/css; charset=utf-8",
+                include_bytes!("reader-tools.css"),
+            )
+        }
         _ => {}
     }
     let file = media.lock().unwrap().get(path).cloned();

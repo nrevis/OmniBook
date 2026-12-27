@@ -1,0 +1,107 @@
+.toolset,
+.toolfield {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+.toolset {
+  padding: 3px;
+  overflow-wrap: anywhere;
+}
+.toolset .cap:not(:first-child) {
+  margin-top: 12px;
+}
+.toolfield {
+  font-size: 13px;
+  color: var(--muted);
+  gap: 4px;
+}
+.toolfield input,
+.toolfield select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  border-radius: var(--round);
+  border: 1px solid var(--line);
+  padding: 0 10px;
+  color: var(--text);
+  background: var(--panel);
+  font-size: 15px;
+}
+.toolcheck {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 34px;
+}
+dialog .stack .toolcheck input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--ink);
+  padding: 0;
+}
+.sleepy {
+  flex-wrap: wrap;
+}
+#app.speed-clean .focusWord .context {
+  visibility: hidden;
+}
+#app[data-guide='off'] #word::before,
+#app[data-guide='off'] #word::after {
+  display: none;
+}
+#app[data-guide='line'] #word::before,
+#app[data-guide='line'] #word::after {
+  width: 1px;
+  height: 100%;
+  opacity: 0.24;
+}
+#app[data-guide='brackets'] #word::before,
+#app[data-guide='brackets'] #word::after {
+  width: 0.56em;
+  left: calc(50% - 0.28em);
+  height: 0.16em;
+  border: 2px solid var(--ink);
+  background: transparent;
+}
+#app[data-guide='brackets'] #word::before {
+  border-bottom: 0;
+}
+#app[data-guide='brackets'] #word::after {
+  border-top: 0;
+}
+.tracklist summary {
+  cursor: pointer;
+  padding: 12px 4px;
+  overflow-wrap: anywhere;
+}
+.tracklist button {
+  width: 100%;
+}
+.save-quote {
+  position: fixed;
+  z-index: 20;
+  box-shadow: 0 3px 14px #0003;
+}
+.toolset blockquote {
+  margin: 0 0 6px;
+  padding: 8px 14px;
+  border-inline-start: 3px solid var(--ink);
+  white-space: pre-line;
+  max-height: 20vh;
+  overflow: auto;
+}
+.toolfield textarea {
+  border: 1px solid var(--line);
+  padding: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  width: 100%;
+  resize: vertical;
+}
+::highlight(reader-quote) {
+  background-color: color-mix(in srgb, var(--ink) 24%, transparent);
+}

@@ -124,6 +124,218 @@ const palettes = [
 ]
 const systemTheme = matchMedia('(prefers-color-scheme: dark)')
 const mac = /Mac/.test(navigator.platform)
+const typeDefaults = {
+  zoom: 21,
+  leading: 150,
+  paragraph: 10,
+  indent: 0,
+  margin: 30,
+  top: 20,
+  bottom: 20,
+  heading: 130,
+  family: 0,
+  justify: false,
+  hyphens: false,
+  center: false,
+  edges: 20,
+}
+const typeFields = [
+  ['zoom', 'Размер шрифта', 14, 48, 1, 'пкс'],
+  ['leading', 'Межстрочный интервал', 110, 210, 5, '%'],
+  ['paragraph', 'Между абзацами', 0, 36, 1, 'пкс'],
+  ['indent', 'Красная строка', 0, 80, 2, 'пкс'],
+  ['margin', 'Поля по бокам', 0, 96, 2, 'пкс'],
+  ['top', 'Верхнее поле', 0, 72, 2, 'пкс'],
+  ['bottom', 'Нижнее поле', 0, 72, 2, 'пкс'],
+  ['heading', 'Размер заголовков', 100, 180, 5, '%'],
+  ['edges', 'Листание по краям', 0, 30, 1, '%'],
+]
+// Only the font explicitly chosen in Aa is retained. A WebView without
+// persistent storage can still load its bytes for the current session.
+let localFace = null,
+  localName = ''
+async function fontData(update) {
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('omni-book-font', 1)
+    request.onupgradeneeded = () => request.result.createObjectStore('fonts')
+    request.onerror = request.onblocked = () => reject(Error('Font storage unavailable'))
+    request.onsuccess = () => resolve(request.result)
+  })
+  try {
+    return await new Promise((resolve, reject) => {
+      const reading = update === undefined
+      const tx = db.transaction('fonts', reading ? 'readonly' : 'readwrite')
+      const store = tx.objectStore('fonts')
+      const request = reading
+        ? store.get('local')
+        : update
+          ? store.put(update, 'local')
+          : store.delete('local')
+      tx.oncomplete = () => resolve(request.result)
+      tx.onabort = tx.onerror = () => reject(tx.error)
+    })
+  } finally {
+    db.close()
+  }
+}
+async function setLocalFace(value) {
+  if (!value) return
+  const face = await new FontFace('BookLocal', value.bytes).load()
+  if (localFace) document.fonts.delete(localFace)
+  document.fonts.add(face)
+  localFace = face
+  localName = value.name
+}
+async function pickFont(file) {
+  if (!file) return
+  const status = el('#fontStatus')
+  if (!/\.(ttf|otf)$/iu.test(file.name) || !file.size || file.size > 16 * 1024 * 1024) {
+    status.textContent = 'Выберите файл TTF или OTF до 16 МБ.'
+    return
+  }
+  let font
+  try {
+    font = { name: file.name, bytes: await file.arrayBuffer() }
+    await setLocalFace(font)
+  } catch {
+    status.textContent = 'Не удалось прочитать шрифт. Проверьте файл.'
+    return
+  }
+  pref.family = 5
+  historyPages = []
+  theme()
+  if (mode === 'reader') fit()
+  if (status.isConnected) typography()
+  try {
+    await fontData(font)
+  } catch {
+    if (el('#fontStatus'))
+      el('#fontStatus').textContent = 'Хранилище недоступно. Шрифт действует до закрытия окна.'
+  }
+}
+
+function typography() {
+  const layouts = ['Прокрутка', 'Страница', 'Разворот']
+  const active = pref.flow ? 0 : pref.spread ? 2 : 1
+  const options =
+    [
+      'С засечками',
+      'Системный',
+      'Без засечек',
+      'Моноширинный',
+      'JetBrains Mono',
+      ...(localFace ? [localName] : []),
+    ]
+      .map(
+        (name, i) =>
+          '<option value="' +
+          i +
+          '"' +
+          (pref.family === i ? ' selected' : '') +
+          '>' +
+          esc(name) +
+          '</option>',
+      )
+      .join('') + (localFace ? '<option value="forget">Забыть свой шрифт</option>' : '')
+  const sliders = typeFields.map(
+    ([field, label, min, max, step]) =>
+      '<label>' +
+      label +
+      '<input type="range" min="' +
+      min +
+      '" max="' +
+      max +
+      '" step="' +
+      step +
+      '" value="' +
+      pref[field] +
+      '" data-field="' +
+      field +
+      '"><output></output></label>',
+  )
+  const toggle = (field, name) =>
+    '<label><input type="checkbox" data-field="' +
+    field +
+    '"' +
+    (pref[field] ? ' checked' : '') +
+    '>' +
+    name +
+    '</label>'
+  dialog(
+    'Текст и чтение',
+    '<div class="reading-modes tabs">' +
+      tabs('reading', layouts, active) +
+      '</div>' +
+      '<div class="typography"><div class="typeface"><label for="fontFamily">Шрифт</label><select id="fontFamily" data-field="family">' +
+      options +
+      '</select>' +
+      '<button id="chooseFont" title="Открыть свой шрифт TTF или OTF" aria-label="Открыть свой шрифт TTF или OTF">' +
+      icon('folder') +
+      '</button>' +
+      '<input type="file" id="fontFile" accept=".ttf,.otf" hidden></div><div id="fontStatus" role="status"></div>' +
+      sliders.slice(0, 4).join('') +
+      '<div class="type-checks">' +
+      toggle('justify', 'По ширине') +
+      toggle('hyphens', 'Переносы слов') +
+      '</div>' +
+      '<h3>Поля и заголовки</h3>' +
+      sliders.slice(4, 8).join('') +
+      '<div class="type-checks">' +
+      toggle('center', 'Заголовки по центру') +
+      '</div>' +
+      sliders[8] +
+      '</div>' +
+      button('resetType', 'Вернуть стандартное оформление', '', 'outline'),
+  )
+  const panel = el('.typography')
+  const file = el('#fontFile')
+  el('#chooseFont').onclick = () => file.click()
+  file.onchange = () => {
+    pickFont(file.files[0]).catch(report)
+    file.value = ''
+  }
+  const scroller = modal.querySelector('.stack')
+  function shade() {
+    scroller.classList.toggle(
+      'more-below',
+      scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 2,
+    )
+  }
+  scroller.addEventListener('scroll', shade, { passive: true })
+  shade()
+  function refresh() {
+    for (const [field, , , , , unit] of typeFields) {
+      panel.querySelector('[data-field="' + field + '"]').nextElementSibling.value =
+        field === 'edges' && !pref[field] ? 'выкл' : pref[field] + ' ' + unit
+    }
+  }
+  refresh()
+  panel.oninput = (e) => {
+    const input = e.target,
+      field = input.dataset.field
+    if (!Object.hasOwn(typeDefaults, field)) return
+    if (field === 'family' && input.value === 'forget') {
+      document.fonts.delete(localFace)
+      localFace = null
+      localName = ''
+      if (pref.family === 5) pref.family = 0
+      historyPages = []
+      theme()
+      scheduleFit()
+      typography()
+      fontData(null).catch(() => {
+        if (el('#fontStatus')) el('#fontStatus').textContent = 'Локальное хранилище недоступно.'
+      })
+      return
+    }
+    pref[field] = input.type === 'checkbox' ? input.checked : Number(input.value)
+    historyPages = []
+    theme()
+    refresh()
+    scheduleFit()
+  }
+}
+
 const storage = {
   skin: 0,
   appearance: 0,
@@ -132,7 +344,8 @@ const storage = {
   rail: true,
   spread: false,
   sort: 0,
-  zoom: 21,
+  flow: true,
+  ...typeDefaults,
   wpm: 280,
   custom: ['#f5f2ea', '#fffdf8', '#29261f', '#715634'],
 }
@@ -143,17 +356,22 @@ try {
   for (const [field, max] of Object.entries({
     skin: 2,
     layout: 2,
-    sort: 3,
+    sort: 4,
     appearance: 2,
     palette: palettes.length,
+    family: 5,
   })) {
     if (Number.isInteger(saved[field]) && saved[field] >= 0 && saved[field] <= max)
       storage[field] = saved[field]
   }
-  for (const field of ['fx', 'rail', 'spread']) {
+  // Existing one-page and two-page profiles keep their layout after updating.
+  if (typeof saved.spread === 'boolean') storage.flow = false
+  for (const field of ['fx', 'rail', 'spread', 'flow', 'justify', 'hyphens', 'center']) {
     if (typeof saved[field] === 'boolean') storage[field] = saved[field]
   }
-  if (Number.isInteger(saved.zoom) && saved.zoom >= 14 && saved.zoom <= 48) storage.zoom = saved.zoom
+  for (const [key, , min, max] of typeFields) {
+    if (Number.isInteger(saved[key]) && saved[key] >= min && saved[key] <= max) storage[key] = saved[key]
+  }
   if (Number.isInteger(saved.wpm) && saved.wpm >= 60 && saved.wpm <= 1200) storage.wpm = saved.wpm
   if (
     Array.isArray(saved.custom) &&
@@ -164,6 +382,13 @@ try {
 } catch {}
 const pref = storage
 if (!Number.isInteger(pref.palette)) pref.palette = [0, 14, 15][pref.skin] ?? 0
+fontData()
+  .then(setLocalFace)
+  .catch(() => {})
+  .then(() => {
+    if (pref.family === 5 && !localFace) pref.family = 0
+    if (mode === 'reader' && pref.family === 5) scheduleFit()
+  })
 const last = () => books.reduce((best, b) => (b.last > (best?.last || 0) && b.pct < 100 ? b : best), null)
 const dark = () => (pref.appearance === 0 ? systemTheme.matches : pref.appearance === 2)
 function colors(n) {
@@ -256,8 +481,8 @@ function cover(b) {
   return `<span class="cover">${b.cover ? `<img loading="lazy" src="${esc(b.cover)}" alt="">` : `<span class="fallback" style="--h:${color}"><strong>${esc(b.title)}</strong><em>${esc(b.fmt.toUpperCase())}</em></span>`}</span>`
 }
 const filters = ['Все форматы', 'FB2 и EPUB', 'PDF', 'Текст', 'Комиксы']
-const orders = ['Недавние', 'Название', 'Автор', 'Прогресс']
-const groups = ['Все книги', 'Продолжаю', 'Закладки', 'Авторы', 'Коллекции', 'Папки']
+const orders = ['Недавние', 'Название', 'Автор', 'Прогресс', 'Серия и номер']
+const groups = ['Все книги', 'Продолжаю', 'Закладки', 'Авторы', 'Коллекции', 'Папки', 'Серии']
 const names = ['Обычный', 'Wasteland', 'Cyberpunk']
 const collation = new Intl.Collator('ru', { numeric: true, sensitivity: 'base' })
 const norm = (s) => s.toLocaleLowerCase().replaceAll('ё', 'е')
@@ -273,6 +498,10 @@ function visible() {
     (a, b) => collation.compare(a.title, b.title),
     (a, b) => collation.compare(a.author, b.author),
     (a, b) => b.pct - a.pct,
+    (a, b) =>
+      collation.compare(a.series || '', b.series || '') ||
+      collation.compare(a.number || '', b.number || '') ||
+      collation.compare(a.title, b.title),
   ][pref.sort]
   return books
     .filter((b) => {
@@ -280,6 +509,7 @@ function visible() {
       if (group === 2 && !b.marks) return false
       if (group === 3 && b.author !== author) return false
       if (group === 4 && !b.folders.includes(author)) return false
+      if (group === 6 && b.series !== author) return false
       if (
         fmt &&
         ![[], ['fb2', 'epub'], ['pdf'], ['txt', 'md', 'markdown'], ['cbz', 'cbr']][fmt].includes(b.fmt)
@@ -296,9 +526,11 @@ function visible() {
     .sort(compare)
 }
 function facets(type) {
-  return [...new Set(books.flatMap((b) => (type === 3 ? [b.author] : b.folders)).filter(Boolean))].sort(
-    collation.compare,
-  )
+  return [
+    ...new Set(
+      books.flatMap((b) => (type === 3 ? [b.author] : type === 6 ? [b.series] : b.folders)).filter(Boolean),
+    ),
+  ].sort(collation.compare)
 }
 const cleanPath = (p) => (p || '').replaceAll('\\', '/').replace(/\/$/, '') || '/'
 const basename = (path) => path.split('/').pop() || path
@@ -340,6 +572,7 @@ function sidebar() {
     facets(3).length,
     facets(4).length,
     new Set(books.map((b) => b.directory).filter(Boolean)).size,
+    facets(6).length,
   ]
   return (
     groups
@@ -347,7 +580,7 @@ function sidebar() {
         button(
           'group:' + i,
           g + '<small>' + counts[i] + '</small>',
-          ['box', 'recent', 'badge', 'people', 'layers', 'folder'][i],
+          ['box', 'recent', 'badge', 'people', 'layers', 'folder', 'book'][i],
           group === i ? 'chosen' : '',
         ),
       )
@@ -440,7 +673,7 @@ function tiles() {
   let path = ''
   if (group === 5)
     path = `<div class="path row">${directory ? button('up', '', 'back', '', 'На уровень выше') : ''}<span class="truncate" title="${esc(directory)}">${esc(directory || 'По расположению на диске')}</span>${button('sources', 'Источники', 'folder', 'outline')}</div>`
-  if (group === 3 || group === 4)
+  if (group === 3 || group === 4 || group === 6)
     path = `<div class="path row">${button('group:' + group, '<span class="truncate">' + esc(author) + '</span>', 'down', 'outline')}</div>`
   let body
   if (!books.length)
@@ -486,7 +719,7 @@ function title(text) {
 
 async function accept(data) {
   if (!data) return
-  stop()
+  leaveMode()
   audio.pause()
   if (data.tracks) {
     if (data.library) {
@@ -523,6 +756,10 @@ async function scan(a) {
     hideProgress()
   }
 }
+function leaveMode() {
+  stop()
+  window.readerTools?.leaving?.()
+}
 function stop() {
   clearTimeout(wordTimer)
   wordTimer = 0
@@ -532,20 +769,26 @@ async function open(id, speed = false) {
   if (!id) return
   if (mode === 'audio') audio.pause()
   await saveActive()
-  stop()
+  leaveMode()
   audio.pause()
   const b = books.find((x) => x.id === id)
   if (!b) throw Error('Обновите библиотеку')
   notice('Открываю книгу…', 0)
   const data = await call('open', { id, spread: pref.spread })
-  graphicZoom = 1
   more?.disconnect()
   title(b.title)
-  notice('')
   if (mode === 'library') scroll = scrollY
-  if (data.warning) notice(data.warning)
   book = b
+  replaceDocument(data, speed)
+  await saveBook()
+}
+function replaceDocument(data, speed = false) {
+  stop()
+  clearTimeout(saver)
+  graphicZoom = 1
+  notice(data.warning || '')
   doc = data
+  end = 0
   at = Math.max(0, Math.min(data.at, (data.body?.length || data.pages) - 1))
   clock = Date.now()
   mode = speed && data.body ? 'speed' : 'reader'
@@ -553,11 +796,11 @@ async function open(id, speed = false) {
   slim = false
   render()
   scrollTo(0, 0)
-  await saveBook()
 }
 async function saveBook(mark = false, note = '') {
-  clearTimeout(saver)
   if (!doc || !['reader', 'speed'].includes(mode)) return
+  if (mode === 'reader') el('.sheet.flow')?.onscroll?.()
+  clearTimeout(saver)
   const view = doc,
     b = book
   const seconds = Math.floor((Date.now() - clock) / 1000)
@@ -577,9 +820,7 @@ function delayedSave() {
   saver = setTimeout(() => saveBook().catch(report), 550)
 }
 function chapter(position = at) {
-  let i = 0
-  while (i + 1 < doc.chapters.length && doc.chapters[i + 1][1] <= position) i++
-  return i
+  return Math.max(0, lowerBound(doc.chapters.length, (i) => doc.chapters[i][1] > position) - 1)
 }
 const focusButtons = () =>
   button('slim', '', 'layers', 'outline', 'Скрыть панели · H') +
@@ -594,9 +835,22 @@ function movePosition(next) {
   if (at && /[\uDC00-\uDFFF]/.test(body[at])) at--
 }
 let graphicZoom = 1
+function spreadHint() {
+  const label = el('.reader .bar b')
+  if (!label) return
+  label.textContent = 'Для разворота расширьте окно'
+  setTimeout(() => {
+    if (label.isConnected) label.textContent = book.title
+  }, 2400)
+}
+function wideEnough() {
+  return innerWidth >= Math.max(740, pref.zoom * 29)
+}
 function reader() {
   const g = doc.graphic
-  const spread = pref.spread && (!g || doc.graphicNext)
+  const flow = !g && pref.flow
+  const spread = pref.spread && (g ? !!doc.graphicNext : !flow && wideEnough())
+  const paired = pref.spread && !flow
   const buttons =
     (g
       ? ''
@@ -605,86 +859,274 @@ function reader() {
         button('speed', 'Скорочтение', 'tempo', '', 'Скорочтение · R')) +
     button('bookmark', '', 'badge', doc.marks.some((m) => m.at === at) ? 'on' : '', 'Закладка · B') +
     button('marks', '', 'notes', '', 'Закладки и заметки') +
-    button(
-      'spread',
-      '',
-      'book',
-      pref.spread ? 'on' : '',
-      (pref.spread ? 'Одна страница' : 'Разворот') + ' · D',
-    ) +
+    button('spread', '', 'book', paired ? 'on' : '', (paired ? 'Одна страница' : 'Разворот') + ' · D') +
     (g
       ? button('font', '', 'magnify', '', 'Масштаб страниц')
-      : button('font', 'Aa', '', '', 'Размер шрифта')) +
+      : button('font', 'Aa', '', '', 'Текст и чтение · A')) +
     button('prefs', '', 'palette', '', 'Оформление') +
+    (window.readerTools?.buttons?.() || '') +
     focusButtons()
   const page = (url, n) =>
     g ? `<img class="page" alt="Страница ${n}" src="${esc(url)}">` : '<article></article>'
   const pageNumber = at + 1 + (spread ? '–' + (at + 2) : '') + ' / ' + doc.pages
   root.innerHTML = `<div class="reader"><div class="spread bar"><div class="row">${button('back', '', 'back', '', 'К библиотеке')}<b class="truncate">${esc(book.title)}</b></div><div class="toolbar">${buttons}</div></div>
-    <div class="sheet ${g ? 'graphic' : 'text'} ${spread ? 'pair' : ''}"><div class="leaves">${page(g, at + 1)}${spread ? page(doc.graphicNext, at + 2) : ''}</div></div>
+    <div class="sheet ${g ? 'graphic' : 'text'} ${spread ? 'pair' : flow ? 'flow' : ''}"><div class="leaves">${page(g, at + 1)}${spread ? page(doc.graphicNext, at + 2) : ''}</div></div>
     <div class="spread bottom">${button('prev', '', 'back', '', 'Назад')}<small class="truncate">${g ? pageNumber : esc(doc.chapters[chapter()][0])}</small>
     <input id="seek" type="range" min="0" max="${(g ? doc.pages : doc.body.length) - 1}" value="${at}" aria-label="Позиция">
     <b class="stat">${pct()}%</b>${button('next', '', 'next', 'on', 'Вперёд')}</div></div>${recover()}`
-  el('[data-a="spread"]').setAttribute('aria-pressed', String(pref.spread))
+  el('[data-a="spread"]').setAttribute('aria-pressed', String(paired))
   el('#seek').onchange = (e) => {
     historyPages = []
     go(+e.target.value).catch(report)
   }
   fit()
+  window.readerTools?.ready?.()
   el('.sheet').onclick = (e) => {
-    if (!getSelection().isCollapsed || (g && graphicZoom > 1)) return
+    if (!pref.edges || !getSelection().isCollapsed || (g && graphicZoom > 1)) return
+    // Dragging a scrollbar or clicking its track is never a page turn.
+    if (e.clientX >= e.currentTarget.getBoundingClientRect().left + e.currentTarget.clientWidth) return
     const x = (e.clientX - e.currentTarget.getBoundingClientRect().left) / e.currentTarget.clientWidth
-    if (x < 0.2) dispatch('prev')
-    else if (x > 0.8) dispatch('next')
+    if (x < pref.edges / 100) dispatch('prev')
+    else if (x > 1 - pref.edges / 100) dispatch('next')
   }
 }
 
-// Preserve the original UTF-16 offsets used by the native UTF-8 conversion.
+// Text offsets stay in the original UTF-16 stream. Normalising a space before a
+// comma or formatting a list must not move highlights, bookmarks or the cursor.
 const joined = /^[,.;:!?…%)\]»”’]/u
 const listItem = /^([ \t]*)(?:([-*+•‣▪◦])|(\d{1,6})[.)])[ \t]+(.+)$/u
-function typeset(paper, start, stop, chapterIndex) {
-  const body = doc.body,
-    header = doc.chapters[chapterIndex]
-  const heading = header[1] === start ? body.slice(start, Math.min(start + 180, stop)).split('\n', 1)[0] : ''
-  const title = heading && heading.replace(/^#+\s*/u, '').trim() === header[0] ? heading : ''
-  const fragment = document.createDocumentFragment()
-  let list = null
-  if (title) {
-    const h = document.createElement('h2')
-    h.textContent = header[0]
-    fragment.append(h)
+function lowerBound(length, matches) {
+  let lo = 0,
+    hi = length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (matches(mid)) hi = mid
+    else lo = mid + 1
   }
-  const lines = body
-    .slice(start + title.length, stop)
-    .trimEnd()
-    .replace(/^\s*\n/, '')
-    .replace(/\n[ \t]*(?=[,.;:!?…%)\]»”’])/gu, '')
-    .split(/\r?\n/)
-  for (const raw of lines) {
-    const line = raw.trimEnd()
+  return lo
+}
+function typeset(paper, start, stop) {
+  const body = doc.body
+  const fragment = document.createDocumentFragment()
+  let list = null,
+    ch = chapter(start)
+  const lines = /[^\n]+(?:\n[ \t]*(?=[,.;:!?…%)\]»”’])[^\n]+)*/gu
+  for (const match of body.slice(start, stop).matchAll(lines)) {
+    const line = match[0].trimEnd()
     if (!line) continue
-    const item = line.match(listItem)
-    const text = (item ? item[4] : line).replace(/[ \t\u00a0]+(?=[,.;:!?…%)\]»”’])/gu, '')
+    const base = start + match.index
+    while (doc.chapters[ch + 1]?.[1] <= base) ch++
+    const header = doc.chapters[ch]
+    const heading = header[1] === base && line.replace(/^#+\s*/u, '').trim() === header[0]
+    const continuation =
+      base === start && start > 0 && !/\n[ \t]*$/u.test(body.slice(Math.max(start - 256, 0), start))
+    const item = !continuation && !heading && line.match(listItem)
+    const raw = item ? item[4] : heading ? header[0] : line
+    let element
     if (item) {
       const kind = item[3] ? 'ol' : 'ul'
       if (!list || list.localName !== kind) {
         list = document.createElement(kind)
         fragment.append(list)
       }
-      const li = document.createElement('li')
-      li.textContent = text
-      if (item[3]) li.value = Number(item[3])
-      li.style.marginLeft = Math.min(item[1].length * 0.5, 4) + 'em'
-      list.append(li)
+      element = document.createElement('li')
+      if (item[3]) element.value = Number(item[3])
+      element.style.marginLeft = Math.min(item[1].length * 0.5, 4) + 'em'
+      list.append(element)
     } else {
       list = null
-      const p = document.createElement('p')
-      p.textContent = text
-      fragment.append(p)
+      element = document.createElement(heading ? 'h2' : 'p')
+      if (continuation) element.className = 'continued'
+      fragment.append(element)
     }
+    const gaps = []
+    const offset = base + line.length - raw.length
+    element.textContent = raw.replace(/[ \t\r\n\u00a0]+(?=[,.;:!?…%)\]»”’])/gu, (space, pos) => {
+      gaps.push([offset + pos, space.length])
+      return ''
+    })
+    element.dataset.at = base
+    element.dataset.stop = base + line.length
+    element.source = { base, offset, gaps, stop: base + line.length }
   }
   paper.replaceChildren(fragment)
 }
+
+const fontFamilies = [
+  "Georgia, 'Times New Roman', serif",
+  'system-ui, sans-serif',
+  'Arial, Helvetica, sans-serif',
+  'var(--mono)',
+  "'JetBrainsMono Nerd Font', 'JetBrains Mono', var(--mono)",
+  "'BookLocal', Georgia, serif",
+]
+function applyTypography(sheet) {
+  const style = sheet.style
+  style.setProperty('--reading-font', fontFamilies[pref.family])
+  style.setProperty('--reading-size', pref.zoom + 'px')
+  style.setProperty('--leading', pref.leading / 100)
+  style.setProperty('--paragraph', pref.paragraph + 'px')
+  style.setProperty('--indent', pref.indent + 'px')
+  style.setProperty('--inset', pref.margin + 'px')
+  style.setProperty('--top', pref.top + 'px')
+  style.setProperty('--bottom', pref.bottom + 'px')
+  style.setProperty('--heading-size', pref.heading / 100 + 'em')
+  style.setProperty('--heading-align', pref.center ? 'center' : 'left')
+  style.setProperty('--align', pref.justify ? 'justify' : 'left')
+  style.setProperty('--hyphens', pref.hyphens ? 'auto' : 'manual')
+}
+
+// A native scrollbar spans the entire book. Each section reserves a measured
+// or estimated height. Only nearby sections contain paragraphs, even for long
+// books. Filling a section above the reader keeps the same line in place.
+function sectionEnds(body) {
+  const ends = []
+  let from = 0
+  while (from < body.length) {
+    let n = Math.min(body.length, from + 12000)
+    if (n < body.length) {
+      const piece = body.slice(from, n)
+      const line = piece.lastIndexOf('\n')
+      const space = piece.lastIndexOf(' ')
+      if (line > 6000) n = from + line + 1
+      else if (space > 6000) n = from + space + 1
+      if (/[\uDC00-\uDFFF]/.test(body[n])) n++
+      while (n < body.length && (joined.test(body[n]) || /\p{Mark}/u.test(body[n]))) n++
+    }
+    ends.push(n)
+    from = n
+  }
+  return ends
+}
+function glyphRect(element, i) {
+  const text = element.firstChild
+  const range = document.createRange()
+  const n = Math.min(text.length - 1, Math.max(i, 0))
+  range.setStart(text, n)
+  range.setEnd(text, n + 1)
+  return range.getBoundingClientRect()
+}
+function offsetAtY(element, y) {
+  const { base, offset, gaps } = element.source
+  if (y <= element.getBoundingClientRect().top) return base
+  // First visible line, measured by the same browser that wrapped the paragraph.
+  const i = lowerBound(element.firstChild.length, (n) => glyphRect(element, n).bottom > y)
+  if (!i) return base
+  // The bottom leading of a paragraph belongs to the following paragraph.
+  if (i === element.firstChild.length) return skipSpace(doc.body, element.source.stop)
+  let pos = offset + i
+  for (const [gap, length] of gaps) if (gap <= pos) pos += length
+  return Math.min(element.source.stop - 1, pos)
+}
+function topAtOffset(element, pos) {
+  const { offset, gaps } = element.source
+  let n = pos - offset
+  for (const [gap, length] of gaps) if (gap < pos) n -= length
+  return n <= 0 ? element.getBoundingClientRect().top : glyphRect(element, n).top
+}
+
+function continuous(sheet) {
+  const body = doc.body,
+    paper = sheet.querySelector('article')
+  sheet.onscroll = null
+  const ends = (doc.flowEnds ??= sectionEnds(body))
+  const sections = ends.map((to, i) => {
+    const node = document.createElement('div')
+    const from = ends[i - 1] || 0
+    return { node, from, to }
+  })
+  const live = new Set()
+  // Stay below the layout engine's scroll-height limit at very large sizes.
+  const reserveLimit = Math.floor(16000000 / sections.length)
+  const desired = lowerBound(sections.length, (i) => sections[i].to > at)
+  function load(i) {
+    if (live.has(i)) return
+    const { node, from, to } = sections[i]
+    node.style.height = ''
+    typeset(node, from, to)
+    sections[i].rows = node.querySelectorAll('[data-at]')
+    live.add(i)
+  }
+  const contains = (list, pred) => list[Math.min(list.length - 1, lowerBound(list.length, pred))]
+  function locate(i) {
+    const list = sections[i].rows
+    return contains(list, (n) => +list[n].dataset.stop > at)
+  }
+  function fill(i) {
+    for (let n = Math.max(0, i - 1); n <= Math.min(sections.length - 1, i + 1); n++) load(n)
+    if (live.size > 9)
+      for (const n of live) {
+        if (Math.abs(n - i) <= 3) continue
+        const node = sections[n].node
+        node.style.height = Math.min(reserveLimit, node.getBoundingClientRect().height) + 'px'
+        sections[n].rows = null
+        node.replaceChildren()
+        live.delete(n)
+      }
+  }
+  fill(desired)
+  const style = getComputedStyle(paper)
+  const line = parseFloat(style.lineHeight)
+  const width = Math.max(
+    100,
+    paper.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+  )
+  for (const [i, { node, from, to }] of sections.entries()) {
+    if (!live.has(i))
+      node.style.height =
+        Math.min(reserveLimit, Math.ceil(((to - from) * pref.zoom * 0.57) / width) * line) + 'px'
+  }
+  paper.replaceChildren(...sections.map((s) => s.node))
+  const target = locate(desired)
+  const top = () => sheet.getBoundingClientRect().top
+  const anchor = target ? topAtOffset(target, at) : sections[desired].node.getBoundingClientRect().top
+  sheet.scrollTop += anchor - top()
+  let lastY = sheet.scrollTop
+
+  function visibleOffset(y) {
+    const group = contains(sections, (n) => sections[n].node.getBoundingClientRect().bottom > y)
+    const list = group.rows
+    if (!list) return group.from
+    const row = contains(list, (n) => list[n].getBoundingClientRect().bottom > y)
+    return row ? offsetAtY(row, y) : group.from
+  }
+  function update() {
+    if (!sheet.isConnected || mode !== 'reader' || !pref.flow) return
+    const y = top()
+    if (Math.abs(sheet.scrollTop - lastY) > 0.5) {
+      const i = Math.min(
+        sections.length - 1,
+        lowerBound(sections.length, (n) => sections[n].node.getBoundingClientRect().bottom > y),
+      )
+      const here = sections[i].node
+      const before = here.getBoundingClientRect().top
+      const final = sheet.scrollHeight - sheet.clientHeight - sheet.scrollTop <= 1
+      fill(i)
+      const shift = here.getBoundingClientRect().top - before
+      if (final) sheet.scrollTop = sheet.scrollHeight
+      else if (shift) sheet.scrollTop += shift
+      lastY = sheet.scrollTop
+      if (lastY <= 0) movePosition(0)
+      else if (sheet.scrollHeight - lastY - sheet.clientHeight <= 1) movePosition(body.trimEnd().length - 1)
+      else movePosition(visibleOffset(y + line * 0.25))
+      const seek = el('#seek')
+      if (!seek.matches(':active')) seek.value = at
+      el('.reader .stat').textContent = pct() + '%'
+      el('.reader .bottom small').textContent = doc.chapters[chapter()][0]
+      el('[data-a="bookmark"]').classList.toggle(
+        'on',
+        doc.marks.some((m) => m.at === at),
+      )
+      delayedSave()
+    }
+    const final = sheet.scrollHeight - lastY - sheet.clientHeight <= 1
+    sheet.classList.toggle('more-below', !final)
+    end = final ? body.length : Math.max(at + 1, visibleOffset(y + sheet.clientHeight))
+  }
+  update()
+  sheet.onscroll = update
+}
+
 function wordStart(body, n, floor) {
   while (n > floor && /\s/u.test(body[n - 1])) n--
   while (n > floor && !/\s/u.test(body[n - 1])) n--
@@ -712,10 +1154,8 @@ function boundary(body, start, fit, limit) {
 // also works immediately after restoring a saved position or changing text size.
 function measure(paper, from, reverse = false) {
   const body = doc.body
-  const chapterIndex = chapter(reverse ? Math.max(0, from - 1) : from)
-  let limit = reverse
-    ? Math.max(0, from - 12000, doc.chapters[chapterIndex][1])
-    : Math.min(body.length, from + 12000, doc.chapters[chapterIndex + 1]?.[1] ?? body.length)
+  // A chapter boundary is a heading, not a mandatory page break.
+  let limit = reverse ? Math.max(0, from - 12000) : Math.min(body.length, from + 12000)
   if (!reverse) {
     while (limit < body.length && joined.test(body[limit])) limit++
   }
@@ -723,7 +1163,7 @@ function measure(paper, from, reverse = false) {
     high = Math.abs(limit - from)
   while (low < high) {
     const length = Math.ceil((low + high) / 2)
-    typeset(paper, reverse ? from - length : from, reverse ? from : from + length, chapterIndex)
+    typeset(paper, reverse ? from - length : from, reverse ? from : from + length)
     if (paper.scrollHeight <= paper.clientHeight) low = length
     else high = length - 1
   }
@@ -736,10 +1176,28 @@ function measure(paper, from, reverse = false) {
     return n
   }
   let next = boundary(body, from, from + low, limit)
-  typeset(paper, from, next, chapterIndex)
+  // Keep the title with the first line of its chapter when possible.
+  if (next < body.length) {
+    const header = doc.chapters[chapter(next - 1)]
+    if (
+      header[1] > from &&
+      body.slice(from, header[1]).trim() &&
+      !body.slice(header[1], next).trim().includes('\n')
+    )
+      next = header[1]
+  }
+  typeset(paper, from, next)
   paper.scrollTop = 0
   next = skipSpace(body, next)
   return Math.min(body.length, next)
+}
+let fitFrame = 0,
+  pageOrigin = 0
+function scheduleFit() {
+  cancelAnimationFrame(fitFrame)
+  fitFrame = requestAnimationFrame(() => {
+    if (mode === 'reader') fit()
+  })
 }
 function fit() {
   const sheet = el('.sheet')
@@ -748,13 +1206,41 @@ function fit() {
     el('.leaves').style.setProperty('--size', graphicZoom * 100 + '%')
     return
   }
-  let cursor = at
-  for (const paper of sheet.querySelectorAll('article')) {
-    paper.style.fontSize = pref.zoom + 'px'
-    if (cursor >= doc.body.length) paper.replaceChildren()
-    else cursor = measure(paper, cursor)
+  applyTypography(sheet)
+  if (pref.flow) return continuous(sheet)
+  if (sheet.classList.contains('pair') !== (pref.spread && wideEnough())) return reader()
+  const papers = sheet.querySelectorAll('article')
+  const body = doc.body
+  function layout(start) {
+    let cursor = start
+    for (const paper of papers) {
+      if (cursor >= body.length) paper.replaceChildren()
+      else cursor = measure(paper, cursor)
+    }
+    pageOrigin = start
+    end = cursor
   }
-  end = cursor
+  let origin = at
+  // Seeking to the last word or restoring a finished book should reveal
+  // the last complete screen, never a page containing only punctuation.
+  if (!historyPages.length && at > 0 && at !== end) {
+    const last = body.trimEnd().length
+    if (at >= last - 1 || (!body.slice(at, at + 512).includes(' ') && last - at < 65)) {
+      let start = last
+      for (const paper of papers) {
+        if (!start) break
+        start = measure(paper, start, true)
+      }
+      layout(start)
+      if (end > at) return
+    }
+    if (!/\s/u.test(body[at - 1]) || joined.test(body[at])) {
+      const start = wordStart(body, at, Math.max(0, at - 96))
+      if (at - start < 96) origin = start
+    }
+  }
+  layout(origin)
+  if (end <= at && origin !== at) layout(at)
 }
 async function go(n) {
   stop()
@@ -763,11 +1249,22 @@ async function go(n) {
     doc = await call('page', { id: book.id, page: page + 1, spread: pref.spread })
     if (doc.warning) notice(doc.warning)
     at = doc.at
-  } else movePosition(n)
+  } else {
+    movePosition(n)
+    end = 0
+  }
   render()
   delayedSave()
 }
+function scrollText(direction, byLine = false) {
+  const sheet = el('.sheet.flow')
+  const line = (pref.leading * pref.zoom) / 100
+  const distance = byLine ? line : Math.max(line, sheet.clientHeight - line)
+  sheet.scrollBy(0, Math.round(direction * distance))
+  sheet.onscroll()
+}
 async function turn(direction) {
+  if (!doc.graphic && pref.flow) return scrollText(direction)
   if (doc.graphic) {
     const delta = pref.spread && (direction < 0 || doc.graphicNext) ? 2 : 1
     if (direction > 0 && at + delta >= doc.pages) return notice('Конец книги')
@@ -781,7 +1278,8 @@ async function turn(direction) {
   }
   if (!at) return
   if (historyPages.length) return go(historyPages.pop())
-  let prev = at
+  if (!pageOrigin) return
+  let prev = pageOrigin
   for (const paper of el('.sheet').querySelectorAll('article')) {
     if (prev <= 0) break
     prev = measure(paper, prev, true)
@@ -799,7 +1297,7 @@ function zoom(n) {
 function speedReader() {
   root.innerHTML = `<div class="deck">
  <div class="spread bookline"><div class="row">${button('back', '', 'back', '', 'Вернуться к тексту · Esc')}<b class="truncate">${esc(book.title)}</b></div>
- <div class="row"><span class="cap">Скорочтение</span>${button('chapter', 'Главы', 'menu') + button('bookmark', '', 'badge', '', 'Закладка') + focusButtons()}</div></div>
+ <div class="row"><span class="cap">Скорочтение</span>${button('chapter', 'Главы', 'menu') + button('bookmark', '', 'badge', '', 'Закладка') + (window.readerTools?.buttons?.() || '') + focusButtons()}</div></div>
  <div class="focusWord"><div class="context" id="before"></div>
  <button id="word" data-a="run" aria-label="Читать или приостановить"><span></span><b></b><span></span></button>
  <div class="context" id="after"></div></div>
@@ -816,6 +1314,11 @@ function speedReader() {
   }
   showWord()
 }
+function markerEnd(text, start) {
+  if (start && !/\n[ \t]*$/u.test(text.slice(Math.max(start - 80, 0), start))) return start
+  const marker = text.slice(start, start + 40).match(/^(?:[-*+•‣▪◦]|\d{1,6}[.)]|#{1,6})[ \t]+(?=\S)/u)
+  return start + (marker?.[0].length || 0)
+}
 function showWord() {
   const text = doc.body
   while (at > 0 && !/\s/.test(text[at - 1]) && !/\s/.test(text[at])) at--
@@ -828,10 +1331,11 @@ function showWord() {
     if (!rest) return
     return showWord()
   }
+  if (markerEnd(text, m.index) > m.index) m = re.exec(text)
   at = m.index
-  end = re.lastIndex
-  const v = Array.from(m[0]),
-    mid = Math.min(6, Math.floor(v.length / 3))
+  end = window.readerTools?.wordEnd?.(text, at, re.lastIndex) ?? re.lastIndex
+  const v = Array.from(text.slice(at, end).replace(/\s+/gu, ' ')),
+    mid = end > re.lastIndex ? Math.floor(v.length / 2) : Math.min(6, Math.floor(v.length / 3))
   const target = el('#word')
   target.style.fontSize = 'min(82px,' + Math.min(6.6, 64 / (v.length - mid + 1)) + 'vw)'
   target.children[0].textContent = v.slice(0, mid).join('')
@@ -858,7 +1362,8 @@ function step(n) {
   if (n < 0) {
     let i = at
     while (i > 0 && /\s/.test(doc.body[i - 1])) i--
-    movePosition(i - 1)
+    const prev = window.readerTools?.previousWord?.(doc.body, at) ?? wordStart(doc.body, i, 0)
+    movePosition(markerEnd(doc.body, prev) >= at && prev ? wordStart(doc.body, prev, 0) : prev)
   } else {
     while (end < doc.body.length && /\s/.test(doc.body[end])) end++
     if (end >= doc.body.length) {
@@ -887,7 +1392,7 @@ function run() {
       () => {
         if (step(1)) advance()
       },
-      (60000 * factor) / pref.wpm,
+      window.readerTools?.wordDelay?.(doc.body, at, end, pref.wpm) ?? (60000 * factor) / pref.wpm,
     )
   }
   advance()
@@ -904,7 +1409,7 @@ const stamp = (s) => {
     .join(':')
 }
 function loadAudio(data) {
-  stop()
+  leaveMode()
   audio.pause()
   sound = data
   mode = 'audio'
@@ -937,8 +1442,10 @@ function playFile(start) {
     if (player !== audio || mode !== 'audio') return
     try {
       await saveTrack()
-      if (sound.index + 1 < sound.tracks.length) {
-        sound.index++
+      if (player !== audio || mode !== 'audio') return
+      const next = window.readerTools?.adjacent?.(1) ?? sound.index + 1
+      if (sound.tracks[next]) {
+        sound.index = next
         playFile(true)
       }
     } catch (e) {
@@ -968,7 +1475,7 @@ async function saveTrack(mark = false) {
 function listenPane() {
   const t = current()
   root.innerHTML = `<div class="deck"><div class="spread bookline"><div class="row">${button('back', '', 'back', '', 'К библиотеке')}<b>Аудиокниги</b></div>
- <div class="row">${button('sounds', 'Файлы', 'plus', 'outline') + button('audioFolder', 'Папка', 'folder') + button('scanAudio', '', 'recent', 'outline', 'Обновить папки · F5') + button('queue', 'Дорожки', 'menu') + focusButtons()}</div></div>
+ <div class="row">${button('sounds', 'Файлы', 'plus', 'outline') + button('audioFolder', 'Папка', 'folder') + button('scanAudio', '', 'recent', 'outline', 'Обновить папки · F5') + button('queue', 'Дорожки', 'menu') + (window.readerTools?.buttons?.() || '') + focusButtons()}</div></div>
  ${
    t
      ? `<div class="listenPane"><div class="cover"><div class="fallback" style="--h:163">${icon('phones')}<strong>Аудиокнига</strong></div></div>
@@ -1039,13 +1546,15 @@ function notes() {
       button('note', 'Сохранить заметку', 'plus', 'outline') +
       [...doc.marks]
         .sort((a, b) => a.at - b.at)
-        .map((m) =>
-          button(
-            'go:' + m.at,
-            esc(m.note || m.title || m.excerpt || 'Закладка'),
-            'badge',
-            m.at === at ? 'on' : '',
-          ),
+        .map(
+          (m) =>
+            button(
+              'go:' + m.at,
+              esc(m.note || m.title || m.excerpt || 'Закладка'),
+              'badge',
+              m.at === at ? 'on' : '',
+            ) +
+            (m.range ? button('tool:edit-' + doc.marks.indexOf(m), 'Изменить цитату', '', 'outline') : ''),
         )
         .join(''),
   )
@@ -1056,6 +1565,7 @@ async function act(action) {
     n = Number(arg)
   const paletteScroll = modal.open ? el('dialog .stack').scrollTop : 0
   if (modal.open && !['skin', 'palette', 'appearance', 'fx', 'applyColors'].includes(a)) modal.close()
+  if (a === 'tool') return window.readerTools?.act?.(action.slice(5))
   switch (a) {
     case 'quit':
       return post('exit')
@@ -1082,7 +1592,7 @@ async function act(action) {
       return dialog(
         'Клавиши',
         `<p>F5 · пересканировать папки<br>⌘ / Ctrl + O · открыть книги<br>F11 · на весь экран &nbsp; H · панели<br>W · вид библиотеки &nbsp; Esc · вернуться</p>
-   <p>Книга · ← →, колесо или смахивание двумя пальцами для листания. D · разворот, B · закладка, ⌘ / Ctrl + F · поиск, R · скорочтение. Сведение и разведение пальцев меняет масштаб.</p>
+   <p>Книга · ← →, колесо или смахивание двумя пальцами для листания. A · текст и чтение, V · прокрутка, D · разворот, B · закладка, ⌘ / Ctrl + F · поиск, R · скорочтение. Сведение и разведение пальцев меняет масштаб.</p>
    <p>Скорочтение и аудио · пробел запускает или ставит на паузу, −/+ меняют темп.</p>${button('releases', 'Обновления на GitHub', 'recent', 'outline')}`,
       )
     case 'prefs':
@@ -1100,19 +1610,19 @@ async function act(action) {
       if (a === 'skin') pref.palette = [0, 14, 15][n]
       if (a === 'appearance' && !palettes[pref.palette]?.[1]) pref.palette = 0
       theme()
-      if (mode === 'reader') fit()
       preferences()
       if (a === 'palette' && n === palettes.length) el('#paint').scrollIntoView({ block: 'center' })
       else el('dialog .stack').scrollTop = paletteScroll
       el(`dialog [data-a="${action}"]`)?.focus({ preventScroll: true })
       return
     case 'group':
-      if (n === 3 || n === 4) {
+      if (n === 3 || n === 4 || n === 6) {
         const list = facets(n)
         return dialog(
           groups[n],
-          list.map((k, i) => button((n === 3 ? 'author:' : 'collection:') + i, esc(k))).join('') ||
-            '<p>В библиотеке ещё нет данных</p>',
+          list
+            .map((k, i) => button((n === 3 ? 'author:' : n === 6 ? 'series:' : 'collection:') + i, esc(k)))
+            .join('') || '<p>В библиотеке ещё нет данных</p>',
         )
       }
       group = n
@@ -1123,7 +1633,8 @@ async function act(action) {
       return library()
     case 'author':
     case 'collection':
-      group = a === 'author' ? 3 : 4
+    case 'series':
+      group = a === 'author' ? 3 : a === 'series' ? 6 : 4
       author = facets(group)[n]
       chosen = 0
       return library()
@@ -1185,7 +1696,7 @@ async function act(action) {
       return scan(a)
     case 'back':
       if (mode === 'speed') return act('speed')
-      stop()
+      leaveMode()
       audio.pause()
       await saveActive()
       await accept(await call('library'))
@@ -1210,13 +1721,27 @@ async function act(action) {
     case 'go':
       historyPages = []
       return go(n)
+    case 'reading':
+    case 'flow':
     case 'spread': {
+      notice('')
       const wasSpread = pref.spread
-      pref.spread = !wasSpread
+      if (doc.graphic) pref.spread = !wasSpread
+      else {
+        const view =
+          a === 'reading' ? n : a === 'flow' ? (pref.flow ? 1 : 0) : pref.flow || !wasSpread ? 2 : 1
+        pref.flow = view === 0
+        pref.spread = view === 2
+      }
       historyPages = []
       try {
         if (doc.graphic) await go(at)
-        else render()
+        else {
+          end = 0
+          render()
+          if (a === 'reading') typography()
+          if (pref.spread && !wideEnough()) spreadHint()
+        }
       } catch (error) {
         pref.spread = wasSpread
         theme()
@@ -1224,9 +1749,15 @@ async function act(action) {
       }
       return
     }
+    case 'resetType':
+      Object.assign(pref, typeDefaults)
+      historyPages = []
+      render()
+      return typography()
     case 'font':
+      if (!doc.graphic) return typography()
       return dialog(
-        doc.graphic ? 'Масштаб страниц' : 'Размер текста',
+        'Масштаб страниц',
         `<div class="toolbar">${button('zoom:-2', '−', '', 'outline', 'Уменьшить')}<b>${doc.graphic ? Math.round(graphicZoom * 100) + '%' : pref.zoom + ' px'}</b>${button('zoom:2', '+', '', 'outline', 'Увеличить')}</div>`,
       )
     case 'zoom':
@@ -1246,27 +1777,34 @@ async function act(action) {
             button('close', 'Отмена', '', 'on'),
         )
       await saveBook(true)
-      render()
+      el('[data-a="bookmark"]')?.classList.toggle(
+        'on',
+        doc.marks.some((m) => m.at === at),
+      )
       return notice(existing ? 'Закладка снята' : 'Закладка добавлена')
     }
     case 'remove':
       await saveBook(true)
-      render()
+      el('[data-a="bookmark"]')?.classList.toggle(
+        'on',
+        doc.marks.some((m) => m.at === at),
+      )
       return
     case 'note': {
       const note = el('#note').value.trim()
       if (!note) return notice('Введите текст заметки')
       await saveBook(true, note)
-      render()
+      el('[data-a="bookmark"]')?.classList.add('on')
       return notice('Заметка сохранена')
     }
     case 'prev':
     case 'next':
       return turn(a === 'next' ? 1 : -1)
     case 'speed':
-      stop()
+      leaveMode()
       historyPages = []
       if (mode === 'speed') slim = false
+      end = 0
       mode = mode === 'reader' ? 'speed' : 'reader'
       render()
       delayedSave()
@@ -1287,15 +1825,10 @@ async function act(action) {
       loadAudio(await call('sound'))
       return
     case 'queue':
-      return dialog(
-        'Дорожки',
-        sound.tracks
-          .map((t, i) => button('file:' + i, esc(t.name), 'phones', i === sound.index ? 'on' : ''))
-          .join('') || button('sounds', 'Добавить файлы', 'plus'),
-      )
+      return window.readerTools.queue()
     case 'track':
     case 'file': {
-      const i = a === 'track' ? sound.index + n : n
+      const i = a === 'track' ? (window.readerTools?.adjacent?.(n) ?? sound.index + n) : n
       if (!sound.tracks[i]) return
       const playing = !audio.paused
       audio.pause()
@@ -1425,8 +1958,13 @@ document.onkeydown = (e) => {
       }[k]
   } else if (k === 'b') a = 'bookmark'
   else if (k === 'r' && doc.body) a = 'speed'
-  else if (mode === 'reader')
+  else if (mode === 'reader' && !doc.graphic && pref.flow && ['arrowup', 'arrowdown'].includes(k)) {
+    e.preventDefault()
+    return scrollText(k === 'arrowup' ? -1 : 1, true)
+  } else if (mode === 'reader')
     a = {
+      v: doc.graphic ? '' : 'flow',
+      a: 'font',
       d: 'spread',
       arrowleft: 'prev',
       arrowup: 'prev',
@@ -1465,6 +2003,23 @@ document.addEventListener(
       return
     }
     if (mode === 'reader' && doc.graphic && graphicZoom > 1) return
+    if (mode === 'reader' && !doc.graphic && pref.flow && Math.abs(dx) <= Math.abs(dy)) {
+      // Keep native inertia, wheel acceleration and high-resolution trackpad scrolling.
+      if (!e.target.closest?.('.sheet.flow') && dy) {
+        e.preventDefault()
+        const sheet = el('.sheet.flow')
+        sheet.scrollBy(
+          0,
+          dy *
+            (e.deltaMode === 1
+              ? (pref.zoom * pref.leading) / 100
+              : e.deltaMode === 2
+                ? sheet.clientHeight
+                : 1),
+        )
+      }
+      return
+    }
     const area = e.target.closest?.('article')
     if (
       area &&
@@ -1475,7 +2030,10 @@ document.addEventListener(
     if (!delta || pinching) return
     e.preventDefault()
     const now = performance.now()
-    if (now - wheelAt > 165 || Math.sign(wheelSum) !== Math.sign(delta) || e.deltaMode !== 0) {
+    // A mouse often reports several identical pixel-sized notches. Treat each
+    // one as a turn, but lock small inertial events from a single finger swipe.
+    const notch = e.deltaMode !== 0 || (!dx && [96, 100, 120].includes(Math.abs(dy)))
+    if (now - wheelAt > 165 || Math.sign(wheelSum) !== Math.sign(delta) || notch) {
       wheelSum = 0
       wheelLock = false
     }
@@ -1508,7 +2066,7 @@ for (const name of ['gesturestart', 'gesturechange', 'gestureend']) {
 }
 window.addEventListener('resize', () => {
   if (mode === 'reader') {
-    fit()
+    scheduleFit()
     historyPages = []
   }
 })
@@ -1529,7 +2087,7 @@ window.beforeDrop = async () => {
   }
 }
 window.finish = async () => {
-  stop()
+  leaveMode()
   audio.pause()
   try {
     await saveActive()

@@ -96,6 +96,8 @@ pub struct Shelf {
     pub times: BTreeMap<PathBuf, f64>,
     pub marks: BTreeMap<PathBuf, Vec<u64>>,
     pub rate: u16,
+    /// False also for saved queues from versions predating per-folder playback.
+    pub all_tracks: bool,
 }
 impl Shelf {
     pub fn load(path: &Path) -> io::Result<Self> {
@@ -154,6 +156,32 @@ impl Shelf {
     }
     pub fn current(&self) -> Option<&PathBuf> {
         self.tracks.get(self.index)
+    }
+    /// Return an index in the full list. Imports can append individual files
+    /// out of order, so adjacent chapters need not occupy adjacent rows.
+    pub fn adjacent(&self, forward: bool) -> Option<usize> {
+        let current = self.current()?;
+        if self.all_tracks {
+            return if forward {
+                (self.index + 1 < self.tracks.len()).then_some(self.index + 1)
+            } else {
+                self.index.checked_sub(1)
+            };
+        }
+        let order = |a: &Path, b: &Path| {
+            let cmp = natural(a, b).then_with(|| a.cmp(b));
+            if forward {
+                cmp
+            } else {
+                cmp.reverse()
+            }
+        };
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.parent() == current.parent() && order(current, file).is_lt())
+            .min_by(|(_, a), (_, b)| order(a, b))
+            .map(|(index, _)| index)
     }
     pub fn position(&self) -> f64 {
         self.current()

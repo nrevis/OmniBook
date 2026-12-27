@@ -1808,6 +1808,7 @@ dialog .stack .palettes button {
 
 /* Discrete leaves share a baseline; the HTML text remains selectable. */
 .reader {
+  margin: 0 auto;
   width: min(1580px, 100%);
   max-width: none;
   padding: 12px clamp(16px, 2.4vw, 36px);
@@ -1869,11 +1870,12 @@ dialog .stack .palettes button {
   width: 100%;
   max-width: 37em;
   margin: 0 auto;
-  padding: clamp(12px, 2.3vh, 26px) clamp(17px, 3vw, 54px);
-  overflow: auto;
-  line-height: 1.55;
+  padding: var(--top) var(--inset) var(--bottom);
+  overflow: hidden;
+  line-height: var(--leading);
+  font-size: var(--reading-size);
   white-space: pre-wrap;
-  font-family: Georgia, 'Times New Roman', serif;
+  font-family: var(--reading-font);
   overflow-wrap: anywhere;
 }
 .reader .text.pair {
@@ -1905,21 +1907,21 @@ dialog .stack .palettes button {
 }
 .reader .sheet.pair article {
   max-width: none;
-  padding: clamp(20px, 3.8vh, 44px) clamp(21px, 3.2vw, 52px);
+  padding-inline: max(14px, var(--inset));
 }
 .reader .sheet article h2 {
   margin-bottom: 0.75em;
   line-height: 1.25;
 }
 .reader article p {
-  margin: 0 0 0.58em;
+  margin: 0 0 var(--paragraph);
 }
 .reader article :last-child {
   margin-bottom: 0;
 }
 .reader article :is(ul, ol) {
   padding-left: 2.1em;
-  margin: 0 0 0.6em;
+  margin: 0 0 var(--paragraph);
 }
 .reader article li {
   padding-left: 0.24em;
@@ -1990,18 +1992,160 @@ dialog .stack .palettes button {
     max-width: none;
   }
   .reader .bar .toolbar {
-    gap: 5px;
-  }
-  .reader .sheet article {
-    padding: 10px 18px;
-  }
-  .reader .sheet.pair article {
-    padding: 14px 18px;
+    gap: 3px;
+    flex-shrink: 1;
+    max-width: 100%;
   }
   .reader .bottom {
     gap: 9px;
   }
   .reader .bottom button {
     padding: 8px;
+  }
+}
+
+/* A single scrolling surface owns the text, page margins included. */
+.reader .sheet.flow {
+  overflow-y: auto;
+  overflow-anchor: none;
+  scrollbar-gutter: stable both-edges;
+  margin-block: var(--top) var(--bottom);
+}
+.flow .leaves {
+  display: block;
+  height: auto;
+}
+.reader .sheet.flow article {
+  overflow: visible;
+  padding-block: 0;
+}
+.reader .sheet.flow article > div {
+  display: flow-root;
+  padding-bottom: var(--paragraph);
+}
+.reader .sheet.flow article > div:last-child {
+  padding-bottom: 0;
+}
+.reader .sheet article p.continued {
+  text-indent: 0;
+}
+.reader .sheet article p {
+  text-indent: var(--indent);
+  text-align: var(--align);
+}
+.reader .sheet article h2 {
+  text-align: var(--heading-align);
+  font-size: var(--heading-size);
+  letter-spacing: normal;
+}
+.reader .sheet article :is(ul, ol) {
+  white-space: normal;
+}
+.reader .sheet article :is(p, li) {
+  -webkit-hyphens: var(--hyphens);
+  hyphens: var(--hyphens);
+}
+dialog .stack .reading-modes {
+  border-radius: 12px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--line);
+  padding: 3px;
+  margin-bottom: 8px;
+}
+dialog .stack .reading-modes button {
+  justify-content: center;
+  text-align: center;
+}
+.typography {
+  display: grid;
+  gap: 4px;
+  font-size: 14px;
+}
+.typography > label {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(110px, 1fr) 64px;
+  gap: 10px;
+  align-items: center;
+  min-height: 36px;
+}
+.typography output {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.typography select {
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  -webkit-appearance: menulist;
+  appearance: auto;
+  width: 100%;
+  min-width: 0;
+}
+.typography .type-checks {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 8px 0;
+}
+.type-checks label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  cursor: pointer;
+}
+dialog .stack .typography input {
+  cursor: pointer;
+  width: 100%;
+  accent-color: var(--ink);
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+dialog .stack .typography input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+}
+dialog .typography h3 {
+  margin-bottom: 4px;
+}
+.reader .sheet.flow.more-below,
+dialog .stack.more-below {
+  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 13px), transparent);
+  mask-image: linear-gradient(to bottom, black calc(100% - 13px), transparent);
+}
+.typography .typeface {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(134px, 1.14fr) 40px;
+  align-items: center;
+  gap: 10px;
+}
+dialog .stack #chooseFont {
+  width: 40px;
+  justify-self: end;
+  justify-content: center;
+  padding: 8px;
+  border: 1px solid var(--line);
+}
+#fontStatus:empty {
+  display: none;
+}
+#fontStatus {
+  color: var(--muted);
+}
+
+@media (max-height: 540px) {
+  dialog:has(.typography) {
+    padding: 14px 20px;
+  }
+  dialog:has(.typography) h2 {
+    margin-bottom: 2px;
+  }
+  .typography > label {
+    min-height: 30px;
+  }
+  .typography .type-checks {
+    padding: 4px 0;
   }
 }

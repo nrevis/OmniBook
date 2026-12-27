@@ -39,6 +39,8 @@ struct Cursor {
     // Prefix checkpoints bound each conversion, including on very long single lines.
     offsets: Vec<(usize, usize)>,
     graphic: u32,
+    // UTF-8 start of each PDF page when using the text layer.
+    page_offsets: Vec<usize>,
 }
 impl Cursor {
     fn new(id: String, text: String) -> Self {
@@ -55,6 +57,7 @@ impl Cursor {
             text,
             offsets,
             graphic: 0,
+            page_offsets: vec![],
         }
     }
     fn byte(&self, n: usize) -> usize {
@@ -76,9 +79,17 @@ impl Cursor {
         units + self.text[base..end].encode_utf16().count()
     }
     fn marks(&self, b: &Book) -> Value {
-        Value::Array(b.marks.iter().filter(|m|m.text==(self.graphic==0)).map(|m|{
-            json!({"at":if m.text{self.unit(m.pos)}else{m.page.saturating_sub(1) as usize},"title":m.label,"note":m.comment,"excerpt":m.excerpt,"own":m.kind=="desktop"})
-        }).collect())
+        Value::Array(
+            b.marks
+                .iter()
+                .filter(|m| m.text == (self.graphic == 0))
+                .map(|m| {
+                    json!({"at":if m.text{self.unit(m.pos)}else{m.page.saturating_sub(1) as usize},
+                "end":if m.text{self.unit(m.end)}else{0},"range":m.kind=="desktop-quote",
+                "title":m.label,"note":m.comment,"excerpt":m.excerpt,"own":m.kind=="desktop"})
+                })
+                .collect(),
+        )
     }
 }
 pub struct Library {
@@ -112,7 +123,7 @@ impl Library {
                 files.insert(key.clone(), p);
                 key
             });
-            rows.push(json!({"id":id,"title":b.title(),"author":b.info.author,"series":b.info.series,
+            rows.push(json!({"id":id,"title":b.title(),"author":b.info.author,"series":b.info.series,"number":b.info.number,
                 "directory":b.path.parent().map(|p| p.to_string_lossy()),"groups":b.groups,"folders":b.folders,"fmt":b.format(),"pct":b.percent(),"last":b.last,"cover":cover,"marks":b.marks.len(),"time":b.seconds}));
         }
         let folders = sources()?.load()?;
@@ -174,6 +185,11 @@ impl Library {
     }
     fn open(&mut self, id: &str, spread: bool) -> io::Result<Value> {
         let b = select(id)?;
+        if b.format() == "pdf" && b.text {
+            if let Ok(doc) = self.text(id, &b, None) {
+                return Ok(doc);
+            }
+        }
         if matches!(b.format().as_str(), "pdf" | "cbz" | "cbr") {
             let n = if b.graphic_page != 0 {
                 b.graphic_page
@@ -190,10 +206,13 @@ impl Library {
                 }
             });
         }
+        self.text(id, &b, None)
+    }
+    fn text(&mut self, id: &str, b: &Book, page: Option<u32>) -> io::Result<Value> {
         let dir = tempfile::tempdir()?;
-        let file = resolve(&b, dir.path()).map_err(io::Error::other)?;
-        let d = content::read(&b, &file, dir.path(), |_| None).map_err(io::Error::other)?;
-        let c = Cursor::new(id.to_owned(), d.body);
+        let file = resolve(b, dir.path()).map_err(io::Error::other)?;
+        let d = content::read(b, &file, dir.path(), |_| None).map_err(io::Error::other)?;
+        let mut c = Cursor::new(id.to_owned(), d.body);
         let mut pos = c.byte(c.unit(b.pos));
         if !b.context.is_empty() && !c.text[pos..].starts_with(&b.context) {
             if let Some((at, _)) = c
@@ -204,12 +223,28 @@ impl Library {
                 pos = at
             }
         }
+        if b.format() == "pdf" {
+            c.page_offsets = d.chapters.iter().map(|(_, start)| *start).collect();
+            if let Some(page) = page {
+                let i =
+                    (page.saturating_sub(1) as usize).min(c.page_offsets.len().saturating_sub(1));
+                if c.page_offsets.partition_point(|start| *start <= pos) != i + 1 {
+                    pos = c.page_offsets[i];
+                }
+            }
+        }
         let chapters = d
             .chapters
             .iter()
             .map(|(name, at)| json!([name, c.unit(*at)]))
             .collect::<Vec<_>>();
-        let mut out = json!({"id":id,"at":c.unit(pos),"chapters":chapters,"marks":c.marks(&b)});
+        let links = d
+            .links
+            .into_iter()
+            .map(|(from, name, to)| json!([c.unit(from), name, c.unit(to)]))
+            .collect::<Vec<_>>();
+        let mut out =
+            json!({"id":id,"at":c.unit(pos),"chapters":chapters,"links":links,"marks":c.marks(b)});
         out["body"] = json!(c.text);
         self.current = Some(c);
         Ok(out)
@@ -264,6 +299,10 @@ impl Library {
             b.text = c.graphic == 0;
             if b.text {
                 b.pos = c.byte(at);
+                if !c.page_offsets.is_empty() {
+                    b.graphic_page = c.page_offsets.partition_point(|start| *start <= b.pos) as u32;
+                    b.graphic_total = c.page_offsets.len() as u32;
+                }
                 b.text_bytes = c.text.len();
                 b.context = c.text[b.pos..].chars().take(64).collect();
                 b.total = (b.text_bytes.div_ceil(2500) as u32).max(1);
@@ -379,13 +418,18 @@ impl Library {
         }
         let mut media = self.media.lock().unwrap();
         media.retain(|p, _| !p.starts_with("/sound/"));
+        let mut order = (0..self.audio.tracks.len()).collect::<Vec<_>>();
+        order.sort_by(|&a, &b| {
+            natural(&self.audio.tracks[a], &self.audio.tracks[b])
+                .then_with(|| self.audio.tracks[a].cmp(&self.audio.tracks[b]))
+        });
         let tracks=self.audio.tracks.iter().enumerate().map(|(i,p)|{
             let key=format!("/sound/{i}-{}",self.audio.revision);
             media.insert(key.clone(),p.clone());
-            json!({"name":name(p),"src":key,"time":self.audio.times.get(p),"marks":self.audio.marks.get(p)})
+            json!({"name":name(p),"src":key,"folder":p.parent(),"available":p.is_file(),"time":self.audio.times.get(p),"marks":self.audio.marks.get(p)})
         }).collect::<Vec<_>>();
         Ok(
-            json!({"tracks":tracks,"folders":self.audio.folders,"index":self.audio.index,"rate":self.audio.rate,"notice":notice}),
+            json!({"tracks":tracks,"folders":self.audio.folders,"index":self.audio.index,"order":order,"allTracks":self.audio.all_tracks,"rate":self.audio.rate,"notice":notice}),
         )
     }
     fn listen(&mut self, v: &Value) -> io::Result<Value> {
@@ -400,6 +444,9 @@ impl Library {
             return Err(io::Error::other("Очередь уже изменилась"));
         }
         self.audio.index = i;
+        if let Some(all) = v["allTracks"].as_bool() {
+            self.audio.all_tracks = all;
+        }
         let position = v["time"]
             .as_f64()
             .unwrap_or_else(|| self.audio.position())
@@ -415,6 +462,116 @@ impl Library {
         }
         self.audio.save(&sound_path()?)?;
         Ok(json!({"marks":self.audio.marks.get(&key)}))
+    }
+    fn annotation(&self, v: &Value) -> io::Result<Value> {
+        let c = self
+            .current
+            .as_ref()
+            .filter(|c| c.graphic == 0)
+            .ok_or_else(|| io::Error::other("Откройте текст книги"))?;
+        validate(&c.id, v)?;
+        let offset = |key: &str| {
+            v[key]
+                .as_u64()
+                .map(|pos| c.byte(pos as usize))
+                .ok_or_else(|| io::Error::other("Выделите фрагмент текста"))
+        };
+        let (pos, end) = (offset("at")?, offset("end")?);
+        if end <= pos || end - pos > 32000 || c.text[pos..end].trim().is_empty() {
+            return Err(io::Error::other(
+                "Уменьшите выделение или выберите другой фрагмент",
+            ));
+        }
+        let excerpt = &c.text[pos..end];
+        let note = v["note"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(4000)
+            .collect::<String>();
+        let mut result = None;
+        update(|rows| {
+            let Some(b) = rows.iter_mut().find(|b| identity(b) == c.id) else {
+                return;
+            };
+            let old = b
+                .marks
+                .iter()
+                .position(|m| m.kind == "desktop-quote" && m.text && m.pos == pos && m.end == end);
+            if let Some(i) = old {
+                if b.marks[i].excerpt != excerpt
+                    || v["previous"].as_str() != Some(&b.marks[i].comment)
+                {
+                    return;
+                }
+                if v["remove"] == true {
+                    b.marks.remove(i);
+                } else {
+                    b.marks[i].comment = note;
+                }
+            } else if v["previous"].is_null() && v["remove"] != true {
+                b.marks.push(Mark {
+                    text: true,
+                    pos,
+                    end,
+                    kind: "desktop-quote".into(),
+                    label: excerpt.chars().take(90).collect(),
+                    excerpt: excerpt.to_string(),
+                    comment: note,
+                    page: b.page,
+                    ..Mark::default()
+                });
+            } else {
+                return;
+            }
+            result = Some(c.marks(b));
+        })?;
+        result.ok_or_else(|| io::Error::other("Цитата уже изменилась. Откройте книгу заново"))
+    }
+    fn edit(&self, id: &str, v: &Value) -> io::Result<Value> {
+        let active = self
+            .current
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Откройте книгу"))?;
+        validate(&active.id, v)?;
+        let field = |key: &str| {
+            v[key]
+                .as_str()
+                .map(|s| {
+                    s.trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(300)
+                        .collect::<String>()
+                })
+                .ok_or_else(|| io::Error::other("Проверьте поля карточки"))
+        };
+        let (title, author, series, number, folder) = (
+            field("title")?,
+            field("author")?,
+            field("series")?,
+            field("number")?,
+            field("folder")?,
+        );
+        let mut result = None;
+        update(|rows| {
+            if let Some(b) = rows.iter_mut().find(|b| identity(b) == id) {
+                b.info = Info {
+                    title,
+                    author,
+                    series,
+                    number,
+                };
+                if !folder.is_empty() && !b.folders.contains(&folder) {
+                    b.folders.push(folder);
+                }
+                result = Some(
+                    json!({"title":b.title(),"author":b.info.author,"series":b.info.series,"number":b.info.number,"folders":b.folders}),
+                );
+            }
+        })?;
+        result.ok_or_else(|| io::Error::other("Книга уже удалена из библиотеки"))
     }
     pub fn run(&mut self, v: Value, paths: Vec<PathBuf>) -> io::Result<Value> {
         let id = v["id"].as_str().unwrap_or("");
@@ -443,6 +600,30 @@ impl Library {
                 self.list()
             }
             "open" => self.open(id, v["spread"] == true),
+            "metadata" => self.edit(id, &v),
+            "annotation" => self.annotation(&v),
+            "forgetAudio" => {
+                let i = v["index"].as_u64().unwrap_or(u64::MAX) as usize;
+                if !self.loaded
+                    || self.audio.folders.get(i).and_then(|p| p.to_str()) != v["folder"].as_str()
+                    || i >= self.audio.folders.len()
+                {
+                    return Err(io::Error::other("Список папок изменился"));
+                }
+                let folder = self.audio.folders.remove(i);
+                if let Err(e) = self.audio.save(&sound_path()?) {
+                    self.audio.folders.insert(i, folder);
+                    return Err(e);
+                }
+                Ok(json!({"folders":self.audio.folders}))
+            }
+            "pdfText" => {
+                let b = select(id)?;
+                if b.format() != "pdf" {
+                    return Err(io::Error::other("Нужен PDF"));
+                }
+                self.text(id, &b, Some(b.graphic_page.max(1)))
+            }
             "page" => self.page(
                 id,
                 v["page"].as_u64().unwrap_or(1).clamp(1, 1_000_000) as u32,
@@ -614,6 +795,20 @@ mod tests {
         let unmark = app.position(&json!({"id":id,"at":pos}), true).unwrap();
         assert_eq!(unmark["marks"].as_array().unwrap().len(), 1);
         assert_eq!(unmark["marks"][0]["title"], "TUI");
+        let mut quote = json!({"id":id,"at":pos-3,"end":pos+7,"note":"Цитата"});
+        let marks = app.annotation(&quote).unwrap();
+        assert_eq!(marks[1]["excerpt"], "📖 Рассвет");
+        assert_eq!(select(id).unwrap().pos, "Глава 1\n📖 ".len());
+        assert!(app.annotation(&quote).is_err());
+        quote["previous"] = json!("Цитата");
+        quote["note"] = json!("Правка");
+        assert_eq!(app.annotation(&quote).unwrap()[1]["note"], "Правка");
+        quote["remove"] = json!(true);
+        assert!(app.annotation(&quote).is_err());
+        quote["previous"] = json!("Правка");
+        let remaining = app.annotation(&quote).unwrap();
+        assert_eq!(remaining.as_array().unwrap().len(), 1);
+        assert_eq!(remaining[0]["title"], "TUI");
         assert_eq!(fs::read_to_string(file).unwrap(), body);
         let folder = dir.path().join("аудио");
         fs::create_dir(&folder).unwrap();
@@ -632,5 +827,16 @@ mod tests {
             .is_err());
         assert_eq!(rescan["tracks"][1]["time"], 7.5);
         assert_eq!(rescan["tracks"][1]["marks"], json!([7]));
+        assert_eq!(rescan["allTracks"], false);
+        let floor = &rescan["folders"][0];
+        app.run(
+            json!({"action":"forgetAudio","index":0,"folder":floor}),
+            vec![],
+        )
+        .unwrap();
+        let after = app.tracks(vec![], false).unwrap();
+        assert_eq!(after["folders"], json!([]));
+        assert_eq!(after["tracks"][1]["marks"], json!([7]));
+        assert!(folder.join("1.wav").is_file());
     }
 }
