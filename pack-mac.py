@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Build a relocatable app, installer and archive from an arm64 executable and runtime."""
 import argparse
-import json
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -28,40 +28,21 @@ def icon(dest):
 
 
 def licenses(dest):
-    packages = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--offline", "--locked", "--format-version", "1",
-        "--filter-platform", "aarch64-apple-darwin", "--manifest-path", HERE / "Cargo.toml",
-    ]))["packages"]
-    by_name = {p["name"]: p for p in packages}
-    wry = Path(by_name["wry"]["manifest_path"]).parent
-    mit = (wry / "LICENSE-MIT").read_text()
-    mit = mit[mit.index("Permission is hereby granted"):]
-    notices = []
-    for package in sorted(packages, key=lambda p: p["name"]):
-        notices.append("{name} {version} · {license}".format(**package))
-        repo = package.get("repository")
-        if repo:
-            notices.append(repo)
-        directory = Path(package["manifest_path"]).parent
-        files = sorted(f for f in directory.iterdir() if f.is_file() and
-                       f.name.lower().startswith(("license", "licence", "notice", "copying", "copyright")))
-        if files:
-            for path in files:
-                notices += [path.name, path.read_text()]
-        elif repo == "https://github.com/madsmtm/objc2":
-            notices.append("MIT License\nCopyright (c) Mads Marquart and objc2 contributors\n\n" + mit)
-        elif not package["source"] and package["license"] == "MIT":
-            notices.append("MIT License\nCopyright (c) Omni contributors\n\n" + mit)
-        else:
-            raise ValueError(f"Нет лицензии {package['name']}")
+    helper = runpy.run_path(str(HERE / "pack-licenses.py"))
+    packages = helper["packages"]("aarch64-apple-darwin")
+    notices = helper["notices"](packages)
     dest.write_text("\n\n".join(notices), encoding="utf-8")
-    return by_name["omni-book-desktop"]["version"]
+    return next(p["version"] for p in packages if p["name"] == "omni-book-desktop")
 
 
 def package(exe, runtime, output):
     if not (runtime / "bin/python3").is_file():
         raise ValueError("Сначала соберите runtime")
     run("lipo", exe, "-verify_arch", "arm64")
+    reader = exe.with_name("omni-book-reader")
+    run("lipo", reader, "-verify_arch", "arm64")
+    if b"WebKit" in subprocess.check_output(["otool", "-L", reader]):
+        raise ValueError("Экспериментальная читалка не должна зависеть от WebKit")
     output.mkdir(parents=True, exist_ok=True)
     name = "Omni Book"
     folder = output / name
@@ -73,6 +54,9 @@ def package(exe, runtime, output):
     binary = contents / "MacOS/omni-book-desktop"
     binary.parent.mkdir()
     shutil.copy(exe, binary)
+    helper = binary.with_name(reader.name)
+    shutil.copy(reader, helper)
+    run("codesign", "--force", "--sign", "-", "--timestamp=none", helper)
     version = licenses(resources / "Licenses.txt")
     icon(resources / "Book.icns")
     run("ditto", runtime, resources / "runtime")
@@ -98,7 +82,9 @@ def package(exe, runtime, output):
     (folder / "README.txt").write_text(
         f"Omni Book {version} · macOS 13+ · Apple Silicon\n\n"
         "Распакуйте ZIP полностью. Запустите Install.command рядом с приложением.\n"
-        "При обновлении сначала закройте Omni Book. Предыдущий выпуск сохраняется в\n"
+        "В TXT, Markdown, FB2 и EPUB откройте «В книге» → «Читать в Rust · эксперимент».\n"
+        "Для запуска без WebKit откройте Contents/MacOS/omni-book-reader внутри пакета.\n"
+        "При обновлении сначала закройте оба окна. Предыдущий выпуск сохраняется в\n"
         "~/.local/share/omni-book/backups. Можно также перенести Omni Book.app вручную\n"
         "в папку ~/Applications. Библиотека и позиции хранятся отдельно от программы.\n"
         "Приложение подписано локально без нотариального заверения Apple.\n"

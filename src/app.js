@@ -1006,6 +1006,7 @@ async function saveBook(mark = false, note = '') {
   const seconds = Math.floor((Date.now() - clock) / 1000)
   clock += seconds * 1000
   const reply = await call(mark ? 'mark' : 'position', { id: b.id, at, seconds, note })
+  if (reply.stale) notice('Место чтения изменилось в другом окне. Откройте книгу заново.')
   b.pct = reply.pct
   b.last = reply.last
   view.marks = reply.marks
@@ -1693,7 +1694,7 @@ function playFile(start) {
   const player = audio,
     t = current()
   listenPane()
-  if (!t) return
+  if (!t || t.available === false) return
   audio.onloadedmetadata = () => {
     if (player !== audio) return
     if (t.time > 0 && t.time < audio.duration - 0.1) audio.currentTime = t.time
@@ -1748,7 +1749,7 @@ function listenPane() {
    t
      ? `<div class="listenPane"><div class="cover"><div class="fallback" style="--h:163">${icon('phones')}<strong>Аудиокнига</strong></div></div>
  <div class="set"><div class="cap accent">Дорожка ${sound.index + 1} из ${sound.tracks.length}</div><h1>${esc(t.name)}</h1>
- <div class="soft tagline">Сохранение позиции · автоматически</div>
+ <div class="soft tagline">${t.available === false ? 'Дорожка недоступна. Подключите носитель и нажмите F5.' : 'Сохранение позиции · автоматически'}</div>
  <input type="range" min="0" max="1" step=".1" value="0" id="seekAudio" aria-label="Позиция воспроизведения">
  <div class="spread"><b id="elapsed"></b><small id="length"></small></div>
  <div class="row controls">${button('track:-1', '', 'back', 'outline', 'Предыдущая дорожка') + button('seek:-15', '−15 с', '', 'outline') + button('listen', 'Слушать', 'play', 'leader') + button('seek:15', '+15 с', '', 'outline') + button('track:1', '', 'next', 'outline', 'Следующая дорожка')}</div>
@@ -1758,6 +1759,12 @@ function listenPane() {
  }
  <div class="spread afoot"><div class="row">${icon('phones')}<span id="soundStatus" role="status"></span></div><small>Пробел · пауза &nbsp; ← → · 15 секунд</small></div></div>${recover()}`
   if (t) {
+    if (t.available === false) {
+      el('#seekAudio').disabled = true
+      root.querySelectorAll('[data-a="listen"], [data-a="flag"], [data-a^="seek:"]').forEach((b) => {
+        b.disabled = true
+      })
+    }
     el('#seekAudio').onchange = (e) => {
       audio.currentTime = +e.target.value
       saveTrack().catch(report)
@@ -1834,6 +1841,8 @@ async function act(action) {
   const paletteScroll = modal.open ? el('dialog .stack').scrollTop : 0
   if (modal.open && !['settings', 'reading', 'resetType', 'skin', 'palette', 'appearance', 'fx', 'applyColors'].includes(a)) modal.close()
   if (a === 'tool') return window.readerTools?.act?.(action.slice(5))
+  if (mode === 'audio' && current()?.available === false && ['listen', 'seek', 'flag', 'time'].includes(a))
+    return notice('Дорожка недоступна. Подключите носитель и нажмите F5.')
   switch (a) {
     case 'quit':
       return post('exit')

@@ -210,6 +210,21 @@
       await act('spread')
       await act('back')
     }
+    if (window.testReader && fixture) {
+      await open(fixture.id)
+      await act('tool:menu')
+      assert(el('dialog [data-a="tool:native"]'), 'native reader action')
+      await act('tool:native')
+      assert(mode === 'library', 'yield to native reader')
+      for (let i = 0; i < 80; i++) {
+        const updated = await call('library')
+        if (updated.books.find((row) => row.id === fixture.id)?.marks) break
+        await wait(100)
+      }
+      await open(fixture.id)
+      assert(doc.marks.some((m) => m.own), 'native bookmark in desktop reader')
+      await act('back')
+    }
     post('smoke', {
       status: 'ok · ' + books.length + ' books · ' + sound.tracks.length + ' tracks · ' + pos,
     })

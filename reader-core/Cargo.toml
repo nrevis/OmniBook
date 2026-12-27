@@ -1,0 +1,9 @@
+[package]
+name = "omni-book-core"
+version = "0.14.0"
+license = "MIT"
+edition = "2021"
+rust-version = "1.89"
+
+[dependencies]
+encoding_rs = "0.8"

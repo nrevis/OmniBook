@@ -1,0 +1,1150 @@
+//! Continuous reading on a local pixel axis. Only the visible paragraphs
+//! are shaped, so long books do not lose scroll precision or fill the GPU.
+use eframe::egui::{
+    self, pos2, vec2, Color32, Context, FontFamily, FontId, Frame, Galley, Key, Modifiers, Pos2,
+    Rect, RichText, Sense, Ui,
+};
+use omni_book_core::{byte_boundary, search, Document, Role};
+use std::ops::Range;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+const COLUMN: f32 = 730.0;
+const CHUNK: usize = 2048;
+
+#[derive(Clone, Copy)]
+struct Block {
+    start: u32,
+    len: u16,
+    role: Role,
+}
+
+impl Block {
+    fn range(self) -> Range<usize> {
+        self.start as usize..self.start as usize + self.len as usize
+    }
+}
+
+// Bound the cost of wrapping pathological single-line TXT files. Prefer
+// breaking at whitespace and always keep byte offsets in the original text.
+fn blocks(doc: &Document) -> Vec<Block> {
+    let mut out = vec![];
+    for p in doc.paragraphs() {
+        let mut start = p.range.start;
+        loop {
+            let text = &doc.body[start..p.range.end];
+            let len = if text.len() <= CHUNK {
+                text.len()
+            } else {
+                let cap = byte_boundary(text, CHUNK);
+                text[..cap]
+                    .rfind(' ')
+                    .filter(|n| *n >= CHUNK / 2)
+                    .map_or(cap, |n| n + 1)
+            };
+            out.push(Block {
+                start: start as u32,
+                len: len as u16,
+                role: p.role,
+            });
+            start += len;
+            if start == p.range.end {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn serif() -> FontFamily {
+    FontFamily::Name("Book".into())
+}
+
+fn setup_font(ctx: &Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut fallback = fonts.families[&FontFamily::Proportional].clone();
+    let path = if cfg!(target_os = "macos") {
+        "/System/Library/Fonts/Supplemental/Georgia.ttf"
+    } else if cfg!(windows) {
+        r"C:\Windows\Fonts\georgia.ttf"
+    } else {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
+    };
+    if let Ok(bytes) = std::fs::read(path) {
+        fonts
+            .font_data
+            .insert("Georgia".into(), egui::FontData::from_owned(bytes).into());
+        fallback.insert(0, "Georgia".into());
+    }
+    fonts.families.insert(serif(), fallback);
+    ctx.set_fonts(fonts);
+    ctx.request_repaint();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Style {
+    size: f32,
+    width: f32,
+    serif: bool,
+    spacing: f32,
+}
+
+struct LineGroup {
+    block: Block,
+    origin: Pos2,
+    galley: Arc<Galley>,
+    height: f32,
+}
+
+impl Style {
+    fn shape(self, ctx: &Context, body: &str, block: Block) -> LineGroup {
+        let heading = block.role == Role::Heading;
+        let size = self.size * if heading { 1.32 } else { 1.0 };
+        let family = match block.role {
+            Role::Code | Role::Table => FontFamily::Monospace,
+            _ if self.serif => serif(),
+            _ => FontFamily::Proportional,
+        };
+        let indent = match block.role {
+            Role::Quote | Role::Verse => self.size,
+            _ => 0.0,
+        };
+        let mut job = egui::text::LayoutJob::simple(
+            body[block.range()].to_owned(),
+            FontId::new(size, family),
+            Color32::PLACEHOLDER,
+            self.width - indent,
+        );
+        job.sections[0].format.line_height = Some(size * self.spacing);
+        job.sections[0].format.valign = egui::Align::Center;
+        let galley = ctx.fonts(|f| f.layout_job(job));
+        let height = if block.role == Role::Blank {
+            self.size * 0.7
+        } else {
+            galley.size().y
+                + match block.role {
+                    Role::Heading => self.size * 0.75,
+                    Role::Verse | Role::Code => 0.0,
+                    _ => self.size * 0.32,
+                }
+        };
+        LineGroup {
+            block,
+            galley,
+            height,
+            origin: pos2(indent, 0.0),
+        }
+    }
+}
+
+impl LineGroup {
+    fn byte(&self, p: Pos2) -> usize {
+        let cursor = self.galley.cursor_from_pos(p - self.origin);
+        let text = self.galley.text();
+        let offset = text
+            .char_indices()
+            .nth(cursor.ccursor.index)
+            .map_or(text.len(), |(n, _)| n);
+        self.block.start as usize + offset
+    }
+
+    fn offset(&self, anchor: usize) -> f32 {
+        let text = self.galley.text();
+        let relative = (anchor - self.block.start as usize).min(text.len());
+        let mut column = text[..relative].chars().count();
+        let mut y = 0.0;
+        for row in &self.galley.rows {
+            y = row.rect.top();
+            if column < row.glyphs.len() {
+                break;
+            }
+            column -= row.glyphs.len();
+        }
+        y
+    }
+
+    fn highlight(&self, painter: &egui::Painter, range: &Range<usize>, color: Color32) {
+        let b = self.block.range();
+        let lo = b.start.max(range.start);
+        let hi = b.end.min(range.end);
+        if hi <= lo {
+            return;
+        }
+        let text = self.galley.text();
+        let first = text[..lo - b.start].chars().count();
+        let last = text[..hi - b.start].chars().count();
+        let mut i = 0;
+        for row in &self.galley.rows {
+            let end = i + row.glyphs.len();
+            if first < end && last > i {
+                let rect = Rect::from_min_max(
+                    pos2(row.x_offset(first.saturating_sub(i)), row.rect.top()),
+                    pos2(row.x_offset(last.min(end) - i), row.rect.bottom()),
+                );
+                painter.rect_filled(rect.translate(self.origin.to_vec2()), 3, color);
+            }
+            i = end;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Viewport {
+    first: usize,
+    offset: f32,
+    style: Option<Style>,
+}
+
+impl Viewport {
+    fn layout(
+        &mut self,
+        blocks: &[Block],
+        rect: Rect,
+        anchor: Option<usize>,
+        delta: f32,
+        shape: impl Fn(Block) -> LineGroup,
+    ) -> Vec<LineGroup> {
+        if let Some(at) = anchor {
+            self.first = blocks
+                .partition_point(|b| b.start as usize <= at)
+                .saturating_sub(1);
+            self.offset = shape(blocks[self.first]).offset(at);
+        }
+        self.offset += delta.clamp(-2.0 * rect.height(), 2.0 * rect.height());
+        let mut visible = vec![];
+        // The second pass is only needed near the end: align the last
+        // paragraph to the bottom and fill the remaining space above it.
+        for pass in 0..2 {
+            while self.offset < 0.0 && self.first > 0 {
+                self.first -= 1;
+                self.offset += shape(blocks[self.first]).height;
+            }
+            self.offset = self.offset.max(0.0);
+            let mut y = rect.top() - self.offset;
+            visible.clear();
+            for &block in &blocks[self.first..] {
+                let mut group = shape(block);
+                group.origin += vec2(rect.left(), y);
+                y += group.height;
+                if y <= rect.top() && self.first + 1 < blocks.len() {
+                    self.first += 1;
+                    self.offset -= group.height;
+                } else {
+                    visible.push(group);
+                }
+                if y >= rect.bottom() {
+                    break;
+                }
+            }
+            if pass > 0 || y >= rect.bottom() || (self.first == 0 && self.offset <= 0.0) {
+                break;
+            }
+            self.offset -= rect.bottom() - y;
+        }
+        visible
+    }
+}
+
+// A single worker for a large book. Coalesce pending keystrokes and reject
+// stale results, including those from a previous document or closed search.
+struct SearchWorker {
+    queries: mpsc::Sender<String>,
+    results: mpsc::Receiver<(String, Vec<Range<usize>>)>,
+}
+
+impl SearchWorker {
+    fn new(ctx: Context, doc: Arc<Document>) -> Option<Self> {
+        let (queries, input) = mpsc::channel::<String>();
+        let (output, results) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("book-search".into())
+            .spawn(move || {
+                while let Ok(mut query) = input.recv() {
+                    if let Some(latest) = input.try_iter().last() {
+                        query = latest;
+                    }
+                    let hits = search(&doc.body, &query, 1000);
+                    if output.send((query, hits)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            })
+            .ok()?;
+        Some(Self { queries, results })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+struct Appearance {
+    dark: bool,
+    serif: bool,
+    size: f32,
+    width: f32,
+    spacing: f32,
+}
+
+impl Appearance {
+    fn key() -> egui::Id {
+        egui::Id::new("native-reading")
+    }
+
+    fn restore(ctx: &Context, path: Option<&std::path::Path>) -> Self {
+        if let Some(session) = ctx.data(|d| d.get_temp::<Self>(Self::key())) {
+            return session;
+        }
+        let loaded = path.and_then(|path| {
+            let file = std::fs::File::open(path).ok()?;
+            if !file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= 4096)
+            {
+                return None;
+            }
+            serde_json::from_reader::<_, Self>(file).ok()
+        });
+        let mut out = loaded.unwrap_or(Self {
+            dark: ctx.style().visuals.dark_mode,
+            serif: true,
+            size: 23.0,
+            width: COLUMN,
+            spacing: 1.48,
+        });
+        out.width = out.width.clamp(340.0, 990.0);
+        out.size = out.size.clamp(14.0, 42.0);
+        out.spacing = out.spacing.clamp(1.15, 2.0);
+        out
+    }
+
+    fn save(self, path: &std::path::Path) -> std::io::Result<()> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("Нет папки настроек"))?;
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut file, &self)?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
+pub struct Reader {
+    title: String,
+    doc: Arc<Document>,
+    blocks: Vec<Block>,
+    viewport: Viewport,
+    position: usize,
+    jump: bool,
+    open: bool,
+    bookmark: bool,
+    notice: Option<(String, Instant)>,
+    appearance: Appearance,
+    last_appearance: Appearance,
+    appearance_path: Option<std::path::PathBuf>,
+    selection: Range<usize>,
+    drag_start: usize,
+    finding: bool,
+    focus_search: bool,
+    query: String,
+    hits: Vec<Range<usize>>,
+    hit: usize,
+    worker: Option<SearchWorker>,
+    searching: bool,
+    back: Option<usize>,
+}
+
+impl Reader {
+    pub fn from_context(ctx: &Context, title: String, doc: Document, position: usize) -> Self {
+        setup_font(ctx);
+        #[cfg(not(test))]
+        let appearance_path = crate::state_path().map(|p| p.with_file_name("native-reading.json"));
+        #[cfg(test)]
+        let appearance_path: Option<std::path::PathBuf> = None;
+        let appearance = Appearance::restore(ctx, appearance_path.as_deref());
+        Self {
+            title,
+            blocks: blocks(&doc),
+            position: byte_boundary(&doc.body, position),
+            doc: Arc::new(doc),
+            viewport: Viewport::default(),
+            jump: true,
+            open: false,
+            bookmark: false,
+            notice: None,
+            appearance,
+            last_appearance: appearance,
+            appearance_path,
+            selection: 0..0,
+            drag_start: 0,
+            finding: false,
+            focus_search: false,
+            query: String::new(),
+            hits: vec![],
+            hit: 0,
+            worker: None,
+            searching: false,
+            back: None,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.doc.body
+    }
+    pub fn position(&self) -> usize {
+        self.position
+    }
+    pub fn take_open(&mut self) -> bool {
+        std::mem::take(&mut self.open)
+    }
+    pub fn add_bookmark(&mut self) -> bool {
+        std::mem::take(&mut self.bookmark)
+    }
+    pub fn notice(&mut self, message: String) {
+        self.notice = Some((message, Instant::now()));
+    }
+
+    fn save_appearance(&mut self, ctx: &Context) {
+        if self.appearance == self.last_appearance || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        // Keep the new choices across books even if the state folder is
+        // read-only. Sliders write only on release, never on every frame.
+        ctx.data_mut(|d| d.insert_temp(Appearance::key(), self.appearance));
+        self.last_appearance = self.appearance;
+        if let Some(path) = self.appearance_path.as_deref() {
+            if let Err(e) = self.appearance.save(path) {
+                self.notice(format!("Оформление сохранено только в этом окне · {e}"));
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn go(&mut self, at: usize) {
+        self.position = byte_boundary(self.text(), at);
+        self.jump = true;
+    }
+
+    fn find(&mut self) {
+        self.finding = true;
+        self.focus_search = true;
+    }
+
+    fn start_search(&mut self, ctx: &Context) {
+        self.hit = 0;
+        self.hits.clear();
+        self.searching = false;
+        if self.query.trim().is_empty() {
+            return;
+        }
+        if self.text().len() >= 512 * 1024 && self.worker.is_none() {
+            self.worker = SearchWorker::new(ctx.clone(), Arc::clone(&self.doc));
+        }
+        self.searching = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.queries.send(self.query.clone()).is_ok());
+        if !self.searching {
+            self.hits = search(self.text(), &self.query, 1000);
+        }
+    }
+
+    fn search_bar(&mut self, ui: &mut Ui) {
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .char_limit(512)
+                .hint_text("Найти в книге")
+                .desired_width((ui.available_width() - 215.0).clamp(110.0, 410.0)),
+        );
+        if self.focus_search {
+            response.request_focus();
+            self.focus_search = false;
+        }
+        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let prev = ui.button("↑").on_hover_text("Предыдущее").clicked();
+        let next = ui.button("↓").on_hover_text("Следующее").clicked();
+        if response.changed() {
+            self.start_search(ui.ctx());
+        }
+        let mut ready = response.changed() && !self.searching;
+        if let Some(worker) = &self.worker {
+            for (query, hits) in worker.results.try_iter() {
+                if self.searching && query == self.query {
+                    self.hits = hits;
+                    self.searching = false;
+                    ready = true;
+                }
+            }
+        }
+        let count = self.hits.len();
+        if ready {
+            self.hit = self
+                .hits
+                .iter()
+                .position(|h| h.start >= self.position)
+                .unwrap_or(0);
+        } else if count > 0 {
+            if prev || (enter && ui.input(|i| i.modifiers.shift)) {
+                self.hit = (self.hit + count - 1) % count;
+            } else if next || enter {
+                self.hit = (self.hit + 1) % count;
+            }
+        }
+        if ready || prev || next || enter {
+            if let Some(hit) = self.hits.get(self.hit) {
+                self.go(hit.start);
+            }
+            if enter {
+                response.request_focus();
+            }
+        }
+        if self.searching {
+            ui.spinner();
+        } else if self.hits.is_empty() {
+            if !self.query.is_empty() {
+                ui.weak("Нет совпадений");
+            }
+        } else {
+            ui.label(format!(
+                "{} / {}{}",
+                self.hit + 1,
+                self.hits.len(),
+                if self.hits.len() == 1000 { "+" } else { "" }
+            ));
+        }
+        if ui
+            .button("×")
+            .on_hover_text("Закрыть поиск · Esc")
+            .clicked()
+        {
+            self.finding = false;
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let compact = ui.available_width() < 610.0;
+        ui.spacing_mut().button_padding = vec2(9.0, 6.0);
+        ui.spacing_mut().interact_size.y = 31.0;
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Button, FontId::proportional(14.5));
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        if ui
+            .button("Открыть")
+            .on_hover_text("Выбрать книгу · Ctrl/⌘ O")
+            .clicked()
+        {
+            self.open = true;
+        }
+        let current = self.chapter();
+        ui.menu_button(
+            if compact {
+                "Главы"
+            } else {
+                "Оглавление"
+            },
+            |ui| {
+                ui.set_width(290.0);
+                egui::ScrollArea::vertical().max_height(280.0).show_rows(
+                    ui,
+                    28.0,
+                    self.doc.chapters.len(),
+                    |ui, rows| {
+                        for i in rows {
+                            let (label, at) = &self.doc.chapters[i];
+                            let button = egui::Button::new(label)
+                                .selected(current == i)
+                                .truncate()
+                                .frame(true);
+                            if ui
+                                .add_sized([ui.available_width(), 28.0], button)
+                                .on_hover_text(label)
+                                .clicked()
+                            {
+                                self.go(*at);
+                                ui.close_menu();
+                            }
+                        }
+                    },
+                );
+            },
+        );
+        if let Some(at) = self.back {
+            if ui
+                .button("←")
+                .on_hover_text("Вернуться по ссылке")
+                .clicked()
+            {
+                self.go(at);
+                self.back = None;
+            }
+        }
+        let center = ui.max_rect().center();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.menu_button(RichText::new("Аа").size(17.0), |ui| {
+                ui.set_width(228.0);
+                ui.label("Текст");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.appearance.serif, true, "Книжный");
+                    ui.selectable_value(&mut self.appearance.serif, false, "Без засечек");
+                });
+                ui.add(
+                    egui::Slider::new(&mut self.appearance.size, 14.0..=42.0)
+                        .integer()
+                        .text("Размер"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.appearance.spacing, 1.15..=2.0)
+                        .fixed_decimals(2)
+                        .text("Интервал"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.appearance.width, 340.0..=990.0)
+                        .integer()
+                        .text("Ширина"),
+                );
+                ui.separator();
+                ui.checkbox(&mut self.appearance.dark, "Тёмная тема");
+            });
+            if ui
+                .button(if compact {
+                    "☆"
+                } else {
+                    "☆  Закладка"
+                })
+                .on_hover_text("Добавить закладку · Ctrl/⌘ D")
+                .clicked()
+            {
+                self.bookmark = true;
+            }
+            if ui
+                .selectable_label(self.finding, "Поиск")
+                .on_hover_text("Поиск по тексту · Ctrl/⌘ F")
+                .clicked()
+            {
+                if self.finding {
+                    self.finding = false;
+                } else {
+                    self.find();
+                }
+            }
+            if ui.available_width() > 80.0 {
+                let available = ui.available_rect_before_wrap();
+                let max_width =
+                    2.0 * (center.x - available.left()).min(available.right() - center.x);
+                if max_width > 80.0 {
+                    let rect = Rect::from_center_size(
+                        pos2(center.x, available.center().y),
+                        vec2(max_width - 12.0, 31.0),
+                    );
+                    ui.put(
+                        rect,
+                        egui::Label::new(RichText::new(&self.title).size(15.0))
+                            .halign(egui::Align::Center)
+                            .truncate(),
+                    );
+                }
+            }
+        });
+    }
+
+    fn chapter(&self) -> usize {
+        self.doc
+            .chapters
+            .partition_point(|(_, at)| *at <= self.position)
+            .saturating_sub(1)
+    }
+
+    fn footer(&mut self, ui: &mut Ui, accent: Color32) {
+        let progress = self.position as f32 / self.text().len().max(1) as f32;
+        let chapter = self.chapter();
+        let label = self
+            .doc
+            .chapters
+            .get(chapter)
+            .map_or(self.title.as_str(), |(name, _)| name);
+        let width = ui.available_width();
+        let w = (width * 0.34).min(255.0);
+        ui.allocate_ui(vec2(w, 24.0), |ui| {
+            ui.add(egui::Label::new(RichText::new(label).size(14.0).color(accent)).truncate())
+                .on_hover_text(label);
+        });
+        ui.add_space(12.0);
+        let (r, response) = ui.allocate_exact_size(
+            vec2((ui.available_width() - 70.0).max(10.0), 24.0),
+            Sense::click_and_drag(),
+        );
+        let y = r.center().y;
+        let x = r.left() + progress * r.width();
+        let p = ui.painter();
+        p.line_segment(
+            [r.left_center(), r.right_center()],
+            (3.0, accent.gamma_multiply(0.23)),
+        );
+        p.line_segment([r.left_center(), pos2(x, y)], (3.0, accent));
+        p.circle_filled(
+            pos2(x, y),
+            if response.hovered() { 6.0 } else { 4.0 },
+            accent,
+        );
+        if response.clicked() || response.dragged() {
+            if let Some(point) = response.interact_pointer_pos() {
+                let t = ((point.x - r.left()) / r.width()).clamp(0.0, 1.0);
+                self.go((t * self.text().len() as f32) as usize);
+            }
+        }
+        ui.label(RichText::new(format!("{:.1} %", progress * 100.0)).color(accent));
+    }
+
+    fn keys(&mut self, ctx: &Context) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            self.find();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+            self.open = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
+            self.bookmark = true;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.finding {
+                self.finding = false;
+            } else {
+                self.selection = 0..0;
+            }
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Home)) {
+            self.go(0);
+        }
+        if ctx.input(|i| i.key_pressed(Key::End)) {
+            self.go(self.text().len());
+        }
+        if ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
+            self.appearance.size = (self.appearance.size + 1.0).min(42.0);
+        }
+        if ctx.input(|i| i.key_pressed(Key::Minus)) {
+            self.appearance.size = (self.appearance.size - 1.0).max(14.0);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+            self.selection = 0..self.text().len();
+        }
+        if !self.selection.is_empty()
+            && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+        {
+            ctx.copy_text(self.text()[self.selection.clone()].into());
+            self.notice("Скопировано".into());
+        }
+    }
+
+    fn interact(&mut self, ui: &mut Ui, response: &egui::Response, groups: &[LineGroup]) {
+        let hit = |point: Pos2| {
+            groups
+                .iter()
+                .find(|g| g.origin.y + g.height >= point.y)
+                .or_else(|| groups.last())
+                .map_or(0, |g| g.byte(point))
+        };
+        if response.drag_started() {
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+                self.drag_start = hit(p);
+            }
+        }
+        if let Some(p) = response.interact_pointer_pos() {
+            let at = hit(p);
+            if response.dragged() {
+                self.selection = at.min(self.drag_start)..at.max(self.drag_start);
+            } else if response.double_clicked() {
+                let s = self.text();
+                let lo = s[..at]
+                    .char_indices()
+                    .rev()
+                    .take_while(|(_, c)| c.is_alphanumeric())
+                    .last()
+                    .map_or(at, |(i, _)| i);
+                let hi = s[at..]
+                    .find(|c: char| !c.is_alphanumeric())
+                    .map_or(s.len(), |i| i + at);
+                self.selection = lo..hi;
+            } else if response.clicked() {
+                self.selection = 0..0;
+            }
+        }
+        response.context_menu(|ui| {
+            if ui
+                .add_enabled(!self.selection.is_empty(), egui::Button::new("Скопировать"))
+                .clicked()
+            {
+                ui.ctx()
+                    .copy_text(self.text()[self.selection.clone()].into());
+                ui.close_menu();
+            }
+            if ui.button("Добавить закладку").clicked() {
+                self.bookmark = true;
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn page(&mut self, ui: &mut Ui, accent: Color32, ink: Color32) {
+        let full = ui.available_rect_before_wrap();
+        let response = ui
+            .allocate_rect(full, Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Text);
+        let width = self.appearance.width.min((full.width() - 40.0).max(80.0));
+        let rect =
+            Rect::from_center_size(full.center(), vec2(width, (full.height() - 24.0).max(1.0)));
+        let ctx = ui.ctx();
+        let mut delta = if response.hovered() {
+            -ctx.input(|i| i.smooth_scroll_delta.y)
+        } else {
+            0.0
+        };
+        if !ctx.wants_keyboard_input() {
+            ctx.input(|i| {
+                let page = (rect.height() - self.appearance.size * self.appearance.spacing * 1.5)
+                    .max(30.0);
+                if i.key_pressed(Key::PageDown)
+                    || i.key_pressed(Key::ArrowRight)
+                    || (i.key_pressed(Key::Space) && !i.modifiers.shift)
+                {
+                    delta += page;
+                }
+                if i.key_pressed(Key::PageUp)
+                    || i.key_pressed(Key::ArrowLeft)
+                    || (i.key_pressed(Key::Space) && i.modifiers.shift)
+                {
+                    delta -= page;
+                }
+                if i.key_pressed(Key::ArrowDown) {
+                    delta += self.appearance.size * self.appearance.spacing;
+                }
+                if i.key_pressed(Key::ArrowUp) {
+                    delta -= self.appearance.size * self.appearance.spacing;
+                }
+            });
+        }
+        let style = Style {
+            width,
+            size: self.appearance.size,
+            spacing: self.appearance.spacing,
+            serif: self.appearance.serif && ctx.fonts(|f| f.families().contains(&serif())),
+        };
+        let reflow = self.jump || self.viewport.style != Some(style);
+        let groups = self.viewport.layout(
+            &self.blocks,
+            rect,
+            reflow.then_some(self.position),
+            delta,
+            |b| style.shape(ctx, &self.doc.body, b),
+        );
+        self.jump = false;
+        self.viewport.style = Some(style);
+        if delta != 0.0 {
+            if let Some(g) = groups
+                .iter()
+                .find(|g| g.origin.y + g.galley.size().y > rect.top())
+            {
+                self.position = g.byte(pos2(rect.left(), rect.top()));
+            }
+            ctx.request_repaint();
+        }
+        self.interact(ui, &response, &groups);
+        let painter = ui.painter_at(rect);
+        let highlight = accent.gamma_multiply(0.28);
+        let mut follow = None;
+        for g in groups {
+            if self.finding {
+                let b = g.block.range();
+                let start = self.hits.partition_point(|h| h.end <= b.start);
+                for (i, h) in self
+                    .hits
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take_while(|(_, h)| h.start < b.end)
+                {
+                    g.highlight(
+                        &painter,
+                        h,
+                        if i == self.hit {
+                            Color32::from_rgba_unmultiplied(235, 163, 36, 140)
+                        } else {
+                            highlight
+                        },
+                    );
+                }
+            }
+            g.highlight(&painter, &self.selection, highlight);
+            let block = g.block.range();
+            let start = self
+                .doc
+                .links
+                .partition_point(|(at, _, _)| *at < block.start);
+            for (at, label, to) in self.doc.links[start..]
+                .iter()
+                .take_while(|(at, _, _)| *at < block.end)
+            {
+                if let Some(i) = self.doc.body[*at..block.end].find(label.as_str()) {
+                    let range = *at + i..*at + i + label.len();
+                    g.highlight(&painter, &range, accent.gamma_multiply(0.14));
+                    if response.hover_pos().is_some_and(|p| {
+                        p.y >= g.origin.y
+                            && p.y < g.origin.y + g.height
+                            && range.contains(&g.byte(p))
+                    }) {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if response.clicked() {
+                            follow = Some(*to);
+                        }
+                    }
+                }
+            }
+            let color = if g.block.role == Role::Heading {
+                accent
+            } else {
+                ink
+            };
+            painter.galley(g.origin, g.galley, color);
+        }
+        if let Some(at) = follow {
+            self.back = Some(self.position);
+            self.go(at);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub fn show(&mut self, ctx: &Context) {
+        self.keys(ctx);
+        let (paper, panel, ink, accent) = if self.appearance.dark {
+            (
+                Color32::from_rgb(27, 31, 34),
+                Color32::from_rgb(34, 40, 44),
+                Color32::from_rgb(230, 228, 215),
+                Color32::from_rgb(138, 208, 182),
+            )
+        } else {
+            (
+                Color32::from_rgb(250, 247, 239),
+                Color32::from_rgb(242, 239, 230),
+                Color32::from_rgb(45, 45, 38),
+                Color32::from_rgb(31, 108, 90),
+            )
+        };
+        if ctx.style().visuals.dark_mode != self.appearance.dark {
+            ctx.set_visuals(if self.appearance.dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+        }
+        let frame = Frame::new()
+            .fill(panel)
+            .inner_margin(egui::Margin::symmetric(14, 7));
+        egui::TopBottomPanel::top("tools")
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| self.toolbar(ui));
+                if self.finding {
+                    ui.horizontal(|ui| self.search_bar(ui));
+                }
+            });
+        self.save_appearance(ctx);
+        egui::TopBottomPanel::bottom("progress")
+            .frame(frame)
+            .show(ctx, |ui| {
+                if let Some((msg, time)) = &self.notice {
+                    let timeout = Duration::from_secs(5);
+                    if let Some(left) = timeout.checked_sub(time.elapsed()) {
+                        ui.colored_label(accent, msg);
+                        ctx.request_repaint_after(left);
+                    } else {
+                        self.notice = None;
+                    }
+                }
+                ui.horizontal(|ui| self.footer(ui, accent));
+            });
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(paper))
+            .show(ctx, |ui| self.page(ui, accent, ink));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_is_saved_on_change_and_survives_write_errors_in_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("native-reading.json");
+        let ctx = Context::default();
+        let blank = || Document::plain(b"Chapter 1".to_vec(), true).unwrap();
+        let mut reader = Reader::from_context(&ctx, "A".into(), blank(), 0);
+        reader.appearance_path = Some(path.clone());
+        reader.save_appearance(&ctx);
+        assert!(!path.exists());
+        let chosen = Appearance {
+            dark: !reader.appearance.dark,
+            serif: false,
+            size: 31.0,
+            width: 910.0,
+            spacing: 1.7,
+        };
+        reader.appearance = chosen;
+        reader.save_appearance(&ctx);
+        assert_eq!(
+            Appearance::restore(&Context::default(), Some(&path)),
+            chosen
+        );
+        reader.appearance_path = Some(path.join("not-a-directory"));
+        reader.appearance.width = 450.0;
+        reader.save_appearance(&ctx);
+        assert!(reader.notice.is_some());
+        let next = Reader::from_context(&ctx, "B".into(), blank(), 0);
+        assert_eq!(next.appearance, reader.appearance);
+        assert_eq!(
+            Appearance::restore(&Context::default(), Some(&path)),
+            chosen
+        );
+        std::fs::write(&path, b"incomplete").unwrap();
+        assert_eq!(
+            Appearance::restore(&Context::default(), Some(&path)).width,
+            COLUMN
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"incomplete");
+    }
+
+    #[test]
+    fn bounded_chunks_preserve_all_characters_and_paragraph_boundaries() {
+        let line = format!(
+            "{} {}",
+            "🐋е\u{301}…".repeat(1450),
+            "длинный текст ".repeat(600)
+        );
+        let doc = Document::plain(format!("Глава 1\n\n{line}").into_bytes(), true).unwrap();
+        let spans = blocks(&doc);
+        assert!(spans.iter().all(|b| b.range().len() <= CHUNK));
+        assert_eq!(spans[0].role, Role::Heading);
+        assert_eq!(spans[1].role, Role::Blank);
+        assert_eq!(
+            spans[2..]
+                .iter()
+                .map(|b| &doc.body[b.range()])
+                .collect::<String>(),
+            line
+        );
+    }
+
+    #[test]
+    fn scrolling_720_steps_each_way_is_reversible_and_only_shapes_nearby_text() {
+        let doc = Document::plain(
+            "Сквозь лес бежала светлая дорога.\n\n"
+                .repeat(2100)
+                .into_bytes(),
+            true,
+        )
+        .unwrap();
+        let spans = blocks(&doc);
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            for width in [240.0, 730.0] {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(width, 420.0));
+                let style = Style {
+                    size: 22.0,
+                    width,
+                    serif: false,
+                    spacing: 1.45,
+                };
+                let mut view = Viewport::default();
+                let mut prev = 0;
+                for delta in [17.5, -17.5] {
+                    for _ in 0..720 {
+                        let shaped = std::cell::Cell::new(0);
+                        let groups = view.layout(&spans, rect, None, delta, |b| {
+                            shaped.set(shaped.get() + 1);
+                            style.shape(ctx, &doc.body, b)
+                        });
+                        let top = &groups[0];
+                        let last = groups.last().unwrap();
+                        let byte = top.byte(rect.min);
+                        assert!(if delta > 0.0 {
+                            byte >= prev
+                        } else {
+                            byte <= prev
+                        });
+                        assert!(doc.body.is_char_boundary(byte));
+                        assert!(top.origin.y <= 0.01 && last.origin.y + last.height >= 419.99);
+                        assert!(shaped.get() < 45);
+                        prev = byte;
+                    }
+                    if delta > 0.0 {
+                        assert!(prev > 4000);
+                    }
+                }
+                assert_eq!(prev, 0);
+                assert!(view.offset.abs() < 0.02);
+                let last = view
+                    .layout(&spans, rect, Some(doc.body.len()), 0.0, |b| {
+                        style.shape(ctx, &doc.body, b)
+                    })
+                    .pop()
+                    .unwrap();
+                assert_eq!(last.block.range().end, doc.body.len());
+                assert!((last.origin.y + last.height - rect.bottom()).abs() < 0.02);
+            }
+        });
+    }
+
+    fn key(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn reflow_and_theme_keep_utf8_anchor_selection_and_copy() {
+        let ctx = Context::default();
+        let doc = Document::plain(
+            "Русский текст, ё и 🌔. Это абзац. "
+                .repeat(900)
+                .into_bytes(),
+            true,
+        )
+        .unwrap();
+        let offset = doc.body.char_indices().nth(2041).unwrap().0;
+        let mut reader = Reader::from_context(&ctx, "Тестовая книга".into(), doc, offset);
+        reader.selection = 0.."Русский текст, ё и 🌔".len();
+        let draw = |reader: &mut Reader, w, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 500.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| reader.show(ctx),
+            )
+        };
+        let _ = draw(&mut reader, 950.0, vec![]);
+        reader.appearance.dark = !reader.appearance.dark;
+        reader.appearance.size = 30.0;
+        let output = draw(&mut reader, 420.0, vec![egui::Event::Copy]);
+        assert_eq!(reader.position(), offset);
+        assert_eq!(
+            &reader.text()[reader.selection.clone()],
+            "Русский текст, ё и 🌔"
+        );
+        assert!(output.platform_output.commands.iter().any(
+            |cmd| matches!(cmd,egui::OutputCommand::CopyText(t) if t=="Русский текст, ё и 🌔")
+        ));
+        let _ = draw(&mut reader, 420.0, vec![key(Key::PageDown)]);
+        assert!(reader.position() > offset);
+        let _ = draw(&mut reader, 420.0, vec![key(Key::Home)]);
+        assert_eq!(reader.position(), 0);
+    }
+}

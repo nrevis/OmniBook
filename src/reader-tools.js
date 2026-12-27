@@ -174,10 +174,13 @@
   }
   function adjacent(direction) {
     const { index, tracks, order, allTracks } = sound
-    if (!tracks[index]) return -1
-    if (allTracks || !order) return tracks[index + direction] ? index + direction : -1
-    const list = order.filter((i) => tracks[i].folder === tracks[index].folder)
-    return list[list.indexOf(index) + direction] ?? -1
+    if (!tracks[index] || Math.abs(direction) !== 1) return -1
+    const list = allTracks || !order ? tracks.map((_, i) => i) : order
+    for (let j = list.indexOf(index) + direction; j >= 0 && j < list.length; j += direction) {
+      const t = tracks[list[j]]
+      if (t.available !== false && (allTracks || t.folder === tracks[index].folder)) return list[j]
+    }
+    return -1
   }
   let timer = 0,
     deadline = 0
@@ -231,6 +234,9 @@
         esc(basename(cleanPath(folder))) +
         ' · ' +
         indices.length +
+        (indices.some((i) => sound.tracks[i].available === false)
+          ? ' · недоступно ' + indices.filter((i) => sound.tracks[i].available === false).length
+          : '') +
         '</summary>' +
         indices
           .map((i) => {
@@ -465,6 +471,9 @@
             ? cmd('pdf', doc.graphic ? 'Читать текст PDF' : 'Вернуться к страницам PDF', 'layers')
             : '') +
           (doc.body ? cmd('voice', speaking ? 'Озвучка · читаю' : 'Читать вслух', 'phones') : '') +
+          (doc.body && ['fb2', 'epub', 'txt', 'md', 'markdown'].includes(book.fmt)
+            ? cmd('native', 'Читать в Rust · эксперимент', 'layers')
+            : '') +
           cmd('card', 'Карточка и коллекции', 'box') +
           (refs.length
             ? '<div class="cap">Сноски и ссылки</div>' +
@@ -618,6 +627,26 @@
         return saveQuote(true)
       case 'menu':
         return speaking ? stopVoice() : more()
+      case 'native': {
+        if (mode !== 'reader' || !doc?.body) return
+        const currentBook = book
+        leaveMode()
+        await saveActive()
+        if (book !== currentBook || mode !== 'reader') return
+        await call('launchReader', { id: currentBook.id })
+        if (book !== currentBook || mode !== 'reader') return
+        clearTimeout(saver)
+        library()
+        scrollTo(0, scroll)
+        const refresh = () => {
+          if (mode === 'library' && !modal.open)
+            call('library').then((data) => {
+              if (mode === 'library' && !modal.open) return accept(data)
+            }).catch(report)
+        }
+        window.addEventListener('focus', refresh, { once: true })
+        return
+      }
       case 'voice':
         return voices()
       case 'speak':

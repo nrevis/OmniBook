@@ -19,49 +19,10 @@ use tao::{
 };
 use wry::WebViewBuilder;
 
-// A desktop window does not interpret TUI layout, voice assignments or OCR
-// regions. Preserve these structured values through catalog updates.
-pub type Settings = Value;
-pub mod region {
-    pub type Area = serde_json::Value;
-}
-pub mod android {
-    pub type Archive = serde_json::Value;
-}
-pub mod dialogue {
-    use super::*;
-    #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-    #[serde(transparent)]
-    pub struct Cast(Value);
-    impl Cast {
-        pub fn unused(&self) -> bool {
-            self.0.is_null()
-        }
-    }
-}
-pub mod typeset {
-    use super::*;
-    #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-    #[serde(transparent)]
-    pub struct Style(Value);
-    impl Style {
-        pub fn is_default(&self) -> bool {
-            self.0.is_null()
-        }
-    }
-}
-#[path = "core/catalog.rs"]
-pub mod catalog;
-use catalog::*;
+include!("shared.rs");
 #[path = "core/audio_shelf.rs"]
 pub mod audio_shelf;
-#[path = "core/content.rs"]
-pub mod content;
 mod library;
-#[path = "core/marks.rs"]
-pub mod omni_markdown;
-#[path = "core/python.rs"]
-pub mod omni_reader;
 mod protocol;
 #[path = "core/source_paths.rs"]
 pub mod source_paths;
@@ -102,15 +63,12 @@ fn pick(action: &str) -> Vec<PathBuf> {
         _ => d.pick_folder().into_iter().collect(),
     }
 }
+// The Windows page renderer lives in the main client. The native text
+// reader resolves its extractor next to its executable in catalog::helper.
+#[cfg(windows)]
 fn bundled_python() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    #[cfg(windows)]
     let path = exe.with_file_name("runtime").join("python.exe");
-    #[cfg(not(windows))]
-    let path = exe
-        .parent()?
-        .parent()?
-        .join("Resources/runtime/bin/python3");
     path.is_file().then_some(path)
 }
 
@@ -273,6 +231,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ready = true;
                         #[cfg(debug_assertions)]
                         if smoke {
+                            if std::env::var_os("OMNI_BOOK_READER_SMOKE").is_some() {
+                                let _ = view.evaluate_script("window.testReader = true");
+                            }
                             let _ = view.evaluate_script(include_str!("smoke.js"));
                         }
                     }

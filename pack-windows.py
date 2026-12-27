@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import runpy
 import struct
 import subprocess
 import tempfile
@@ -45,6 +46,8 @@ HELP = """Omni Book для Windows 10/11 x64
 распакуйте в короткий путь, например C:\\Books. Не открывайте EXE внутри ZIP.
 
 Переносной режим. Запустите Omni Book.exe из распакованной папки.
+Через меню «В книге» можно перейти к чтению в Rust. Для запуска без
+WebView2 откройте omni-book-reader.exe. Доступны TXT, Markdown, FB2 и EPUB.
 Папка runtime с Python должна оставаться рядом с EXE. Системный Python
 и установка дополнительных модулей не требуются. Библиотека и позиции
 чтения остаются в профиле Windows, в %LOCALAPPDATA%\\Omni Book.
@@ -95,7 +98,7 @@ def verify(root, stage=None):
     raw = (root / RECORD).read_bytes()
     record = json.loads(raw)
     files = record["files"]
-    required = {EXE, "runtime/python.exe", "runtime/python314.dll", "runtime/python314._pth"}
+    required = {EXE, "omni-book-reader.exe", "runtime/python.exe", "runtime/python314.dll", "runtime/python314._pth"}
     if record["app"] != APP or not required.issubset(files):
         raise ValueError("Это не комплект Omni Book")
     for name, digest in files.items():
@@ -122,7 +125,8 @@ def smoke(root):
             "assert page.render().to_pil().size==(24,32)")
     subprocess.run([root / "runtime/python.exe", "-I", "-B", "-c", code],
                    cwd=root, check=True, timeout=30)
-    subprocess.run([root / EXE, "--version"], cwd=root, check=True, timeout=15)
+    for name in (EXE, "omni-book-reader.exe"):
+        subprocess.run([root / name, "--version"], cwd=root, check=True, timeout=15)
 
 
 def check_webview():
@@ -256,39 +260,21 @@ def obtain(cache: Path, url, expected, offline):
 
 
 def licenses(cache, offline):
-    meta = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--offline", "--locked", "--format-version", "1",
-        "--filter-platform", "x86_64-pc-windows-msvc", "--manifest-path", str(HERE / "Cargo.toml"),
-    ]))
+    helper = runpy.run_path(str(HERE / "pack-licenses.py"))
+    packages = helper["packages"]("x86_64-pc-windows-msvc")
     notices = [url + "\nSHA256 " + digest for url, digest in ARTIFACTS.items()]
     webview = obtain(cache, WEBVIEW, WEBVIEW_SHA, offline).decode()
     # Confirm that Microsoft's notices belong to the exact static loader
     # shipped by the locked Rust crate. Do not redistribute the full SDK.
-    bindings = next(p for p in meta["packages"] if p["name"] == "webview2-com-sys")
+    bindings = next(p for p in packages if p["name"] == "webview2-com-sys")
     loader = Path(bindings["manifest_path"]).parent / "x64/WebView2LoaderStatic.lib"
     with zipfile.ZipFile(io.BytesIO(obtain(cache, SDK, SDK_SHA, offline))) as sdk:
         if sdk.read("build/native/x64/WebView2LoaderStatic.lib") != loader.read_bytes():
             raise ValueError("Для новой версии загрузчика WebView2 нужна сверка лицензий")
         notices.append(SDK + "\nSHA256 " + SDK_SHA)
         notices.extend(sdk.read(n).decode("utf-8-sig") for n in ("LICENSE.txt", "NOTICE.txt"))
-    version = next(p["version"] for p in meta["packages"] if p["name"] == "omni-book-desktop")
-    mit_text = webview[webview.index("Permission is hereby granted"):]
-    for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
-        notices.append(f'{pkg["name"]} {pkg["version"]} — {pkg["license"] or ""}')
-        if pkg["repository"]:
-            notices.append(pkg["repository"])
-        if pkg["source"] is None and pkg["license"] == "MIT":
-            notices.append("MIT License\n\nCopyright (c) Omni contributors\n\n" + mit_text)
-        elif pkg["repository"] == "https://github.com/wravery/webview2-rs":
-            notices.append(webview)
-        else:
-            folder = Path(pkg["manifest_path"]).parent
-            files = sorted(f for f in folder.iterdir() if f.is_file() and
-                           f.name.lower().startswith(("license", "licence", "notice", "copying", "copyright")))
-            if not files:
-                raise ValueError("Нет лицензии " + pkg["name"])
-            for file in files:
-                notices += [file.name, file.read_text(encoding="utf-8")]
+    version = next(p["version"] for p in packages if p["name"] == "omni-book-desktop")
+    notices.extend(helper["notices"](packages, webview))
     return version, "\n\n".join(notices).encode("utf-8-sig")
 
 
@@ -304,9 +290,12 @@ def check_exe(data):
 def collect(exe, cache, offline):
     binary = exe.read_bytes()
     check_exe(binary)
+    reader = exe.with_name("omni-book-reader.exe").read_bytes()
+    check_exe(reader)
     version, notice = licenses(cache, offline)
     files = {
         APP + ".exe": binary,
+        "omni-book-reader.exe": reader,
         "Licenses.txt": notice,
         "Readme.txt": HELP.replace("\n", "\r\n").encode("utf-8-sig"),
         "Install.cmd": batch(), "Check.cmd": batch(" --check"),

@@ -1,15 +1,19 @@
 [workspace]
+members = ["reader-core", "native"]
+default-members = [".", "reader-core", "native"]
 resolver = "3"
 
 [package]
+default-run = "omni-book-desktop"
 name = "omni-book-desktop"
-version = "0.13.0"
+version = "0.14.0"
 license = "MIT"
 edition = "2021"
 rust-version = "1.89"
 
 [dependencies]
-encoding_rs = "0.8"
+omni-book-core = { path = "reader-core" }
+sha2 = "0.10"
 wry = "0.55"
 tao = "0.35"
 rfd = { version = "0.17", default-features = false }

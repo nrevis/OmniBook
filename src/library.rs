@@ -1,16 +1,9 @@
 //! Persistent desktop state. All operations run in order on one worker.
 //! Native dialogs and drag-and-drop are the only source of new filesystem paths.
 use super::*;
-use std::collections::{hash_map::DefaultHasher, HashSet};
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn identity(b: &Book) -> String {
-    let mut h = DefaultHasher::new();
-    (&b.path, &b.member).hash(&mut h);
-    format!("{:016x}", h.finish())
-}
 fn root() -> io::Result<PathBuf> {
     state_path()
         .and_then(|p| p.parent().map(Path::to_owned))
@@ -35,49 +28,31 @@ fn select(id: &str) -> io::Result<Book> {
         .ok_or_else(|| io::Error::other("Обновите библиотеку"))
 }
 struct Cursor {
+    expected: Option<ReadingPoint>,
     id: String,
-    text: String,
-    // Prefix checkpoints bound each conversion, including on very long single lines.
-    offsets: Vec<(usize, usize)>,
+    index: omni_book_core::TextIndex,
     graphic: u32,
     // UTF-8 start of each PDF page when using the text layer.
     page_offsets: Vec<usize>,
 }
 impl Cursor {
     fn new(id: String, text: String) -> Self {
-        let mut units = 0;
-        let mut offsets = vec![(0, 0)];
-        for (i, c) in text.char_indices() {
-            if i - offsets.last().unwrap().0 >= 4096 {
-                offsets.push((i, units))
-            }
-            units += c.len_utf16();
-        }
         Self {
             id,
-            text,
-            offsets,
+            expected: None,
+            index: omni_book_core::TextIndex::new(text),
             graphic: 0,
             page_offsets: vec![],
         }
     }
+    fn text(&self) -> &str {
+        self.index.text()
+    }
     fn byte(&self, n: usize) -> usize {
-        let (base, mut units) = self.offsets[self.offsets.partition_point(|p| p.1 <= n) - 1];
-        for (i, c) in self.text[base..].char_indices() {
-            units += c.len_utf16();
-            if units > n {
-                return base + i;
-            }
-        }
-        self.text.len()
+        self.index.byte(n)
     }
     fn unit(&self, n: usize) -> usize {
-        let (base, units) = self.offsets[self.offsets.partition_point(|p| p.0 <= n) - 1];
-        let mut end = n.min(self.text.len());
-        while !self.text.is_char_boundary(end) {
-            end -= 1
-        }
-        units + self.text[base..end].encode_utf16().count()
+        self.index.unit(n)
     }
     fn marks(&self, b: &Book) -> Value {
         Value::Array(
@@ -241,16 +216,10 @@ impl Library {
         let d = content::read_with_media(b, &file, dir.path(), |_| None, true)
             .map_err(io::Error::other)?;
         let mut c = Cursor::new(id.to_owned(), d.body);
-        let mut pos = c.byte(c.unit(b.pos));
-        if !b.context.is_empty() && !c.text[pos..].starts_with(&b.context) {
-            if let Some((at, _)) = c
-                .text
-                .match_indices(&b.context)
-                .min_by_key(|(at, _)| at.abs_diff(pos))
-            {
-                pos = at
-            }
+        if native_format(b) {
+            c.expected = Some(b.into());
         }
+        let mut pos = omni_book_core::restore_position(c.text(), b.pos, &b.context);
         if b.format() == "pdf" {
             c.page_offsets = d.chapters.iter().map(|(_, start)| *start).collect();
             if let Some(page) = page {
@@ -285,7 +254,7 @@ impl Library {
                 .map(|(from, png, alt)| json!([c.unit(from), png, alt]))
                 .collect(),
         );
-        out["body"] = json!(c.text);
+        out["body"] = json!(c.text());
         self.current = Some(c);
         Ok(out)
     }
@@ -327,26 +296,31 @@ impl Library {
     fn position(&mut self, v: &Value, mark: bool) -> io::Result<Value> {
         let c = self
             .current
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| io::Error::other("Сначала откройте книгу"))?;
         validate(&c.id, v)?;
         let at = v["at"].as_u64().unwrap_or(0) as usize;
         let mut result = None;
+        let mut written = None;
         update(|rows| {
             let Some(b) = rows.iter_mut().find(|b| identity(b) == c.id) else {
                 return;
             };
+            if c.expected
+                .as_ref()
+                .is_some_and(|point| *point != ReadingPoint::from(&*b))
+            {
+                result =
+                    Some(json!({"pct":b.percent(),"marks":c.marks(b),"last":b.last,"stale":true}));
+                return;
+            }
             b.text = c.graphic == 0;
             if b.text {
-                b.pos = c.byte(at);
+                set_text_position(b, c.text(), c.byte(at));
                 if !c.page_offsets.is_empty() {
                     b.graphic_page = c.page_offsets.partition_point(|start| *start <= b.pos) as u32;
                     b.graphic_total = c.page_offsets.len() as u32;
                 }
-                b.text_bytes = c.text.len();
-                b.context = c.text[b.pos..].chars().take(64).collect();
-                b.total = (b.text_bytes.div_ceil(2500) as u32).max(1);
-                b.page = (1 + b.pos as u32 / 2500).min(b.total);
             } else {
                 b.total = c.graphic;
                 b.page = (at.min(c.graphic.saturating_sub(1) as usize) as u32) + 1;
@@ -400,8 +374,12 @@ impl Library {
                     })
                 }
             }
+            written = c.expected.as_ref().map(|_| ReadingPoint::from(&*b));
             result = Some(json!({"pct":b.percent(),"marks":c.marks(b),"last":b.last}))
         })?;
+        if written.is_some() {
+            c.expected = written;
+        }
         result.ok_or_else(|| io::Error::other("Книга уже удалена из библиотеки"))
     }
 
@@ -417,57 +395,54 @@ impl Library {
             }
         }
         if !paths.is_empty() {
-            let before = self.audio.tracks.len();
-            let current = self.audio.current().cloned();
-            let folders = paths
-                .iter()
-                .filter(|p| !p.is_symlink() && p.read_dir().is_ok())
-                .filter_map(|p| p.canonicalize().ok())
-                .collect::<Vec<_>>();
-            let missing = if refresh {
-                paths.len() - folders.len()
-            } else {
-                0
+            self.generation += 1;
+            let token = self.generation;
+            self.scanning.store(token, Ordering::SeqCst);
+            let mut last_update = None;
+            let scan = self.audio.scanner().scan(paths, refresh, |done, total| {
+                let now = std::time::Instant::now();
+                if done == total
+                    || last_update.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(80))
+                {
+                    (self.notify)(
+                        json!({"progress":{"done":done,"total":total,"stage":"Проверяю дорожки","token":token}}),
+                    );
+                    last_update = Some(now);
+                }
+                self.scanning.load(Ordering::SeqCst) == token
+            });
+            let running = self.scanning.swap(0, Ordering::SeqCst) == token;
+            let Some(scan) = scan.filter(|_| running) else {
+                return Err(io::Error::other("Проверка аудиокниг отменена"));
             };
-            let (items, ignored) = collect(paths);
-            self.audio.folders.extend(folders);
-            self.audio.folders.sort();
-            self.audio.folders.dedup();
-            let mut seen: HashSet<_> = self.audio.tracks.iter().cloned().collect();
-            let first = items.first().cloned();
-            self.audio.tracks.extend(
-                items
-                    .into_iter()
-                    .filter(|p| seen.insert(p.clone()))
-                    .take(MAX_FILES.saturating_sub(before)),
-            );
-            if refresh {
-                self.audio.tracks.sort_by(|a, b| natural(a, b));
-            }
-            let selected = if refresh { current } else { first.or(current) };
-            if let Some(i) =
-                selected.and_then(|path| self.audio.tracks.iter().position(|p| p == &path))
-            {
-                self.audio.index = i
+            let update = self.audio.merge_scan(scan, self.audio.index);
+            if let Some(first) = update.first {
+                self.audio.index = first;
             }
             self.audio.save(&sound_path()?)?;
-            notice = format!(
-                "Добавлено {} · пропущено {ignored} · недоступно папок {missing}",
-                self.audio.tracks.len() - before
-            )
+            notice = update.notice;
         }
-        let mut media = self.media.lock().unwrap();
-        media.retain(|p, _| !p.starts_with("/sound/"));
         let mut order = (0..self.audio.tracks.len()).collect::<Vec<_>>();
         order.sort_by(|&a, &b| {
             natural(&self.audio.tracks[a], &self.audio.tracks[b])
                 .then_with(|| self.audio.tracks[a].cmp(&self.audio.tracks[b]))
         });
-        let tracks=self.audio.tracks.iter().enumerate().map(|(i,p)|{
-            let key=format!("/sound/{i}-{}",self.audio.revision);
-            media.insert(key.clone(),p.clone());
-            json!({"name":name(p),"src":key,"folder":p.parent(),"available":p.is_file(),"time":self.audio.times.get(p),"marks":self.audio.marks.get(p)})
-        }).collect::<Vec<_>>();
+        let mut files = std::collections::HashMap::new();
+        let tracks = self
+            .audio
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let key = format!("/sound/{i}-{}", self.audio.revision);
+                files.insert(key.clone(), p.clone());
+                let available = !self.audio.missing.contains(p) && p.is_file();
+                json!({"name":name(p),"src":key,"folder":p.parent(),"available":available,"time":self.audio.times.get(p),"marks":self.audio.marks.get(p)})
+            })
+            .collect::<Vec<_>>();
+        let mut media = self.media.lock().unwrap();
+        media.retain(|p, _| !p.starts_with("/sound/"));
+        media.extend(files);
         Ok(
             json!({"tracks":tracks,"folders":self.audio.folders,"index":self.audio.index,"order":order,"allTracks":self.audio.all_tracks,"rate":self.audio.rate,"notice":notice}),
         )
@@ -517,12 +492,12 @@ impl Library {
                 .ok_or_else(|| io::Error::other("Выделите фрагмент текста"))
         };
         let (pos, end) = (offset("at")?, offset("end")?);
-        if end <= pos || end - pos > 32000 || c.text[pos..end].trim().is_empty() {
+        if end <= pos || end - pos > 32000 || c.text()[pos..end].trim().is_empty() {
             return Err(io::Error::other(
                 "Уменьшите выделение или выберите другой фрагмент",
             ));
         }
-        let excerpt = &c.text[pos..end];
+        let excerpt = &c.text()[pos..end];
         let color = match v.get("color") {
             None => None,
             Some(Value::Null) => Some(None),
@@ -657,6 +632,32 @@ impl Library {
                 self.list()
             }
             "open" => self.open(id, v["spread"] == true),
+            "launchReader" => {
+                let active = self
+                    .current
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Откройте книгу"))?;
+                validate(&active.id, &v)?;
+                if active.graphic != 0 || !native_format(&select(id)?) {
+                    return Err(io::Error::other("Выберите TXT, Markdown, EPUB или FB2"));
+                }
+                // Only pass the catalog identity of the current text. The page
+                // cannot choose an executable, a path or a command-line flag.
+                let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) {
+                    "omni-book-reader.exe"
+                } else {
+                    "omni-book-reader"
+                });
+                let mut child = std::process::Command::new(exe)
+                    .args(["--book", id])
+                    .spawn()?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                self.current = None;
+                self.pages = None;
+                Ok(Value::Null)
+            }
             "metadata" => self.edit(id, &v),
             "annotation" => self.annotation(&v),
             "forgetAudio" => {
@@ -789,19 +790,45 @@ fn bundled_page(exe: PathBuf, path: &Path, target: &Path, n: u32) -> io::Result<
 mod tests {
     use super::*;
     #[test]
+    fn late_browser_event_cannot_rewind_a_native_session() {
+        let dir = tempfile::tempdir().unwrap();
+        TEST_CATALOG.with(|p| *p.borrow_mut() = Some(dir.path().join("books.json")));
+        let file = dir.path().join("book.txt");
+        fs::write(&file, "Лёд 📖 и солнце").unwrap();
+        let b = Book::new(file);
+        let id = identity(&b);
+        remember(&b).unwrap();
+        let mut client = Library::new(Default::default()).unwrap();
+        client.open(&id, false).unwrap();
+        assert!(client
+            .run(json!({"action":"launchReader","id":"--version"}), vec![])
+            .is_err());
+        let reply = client.position(&json!({"id":id, "at":7}), false).unwrap();
+        assert_ne!(reply["stale"], true);
+        let body = client.current.as_ref().unwrap().text().to_owned();
+        let native_pos = body.find("солнце").unwrap();
+        update(|rows| set_text_position(&mut rows[0], &body, native_pos)).unwrap();
+        let reply = client.position(&json!({"id":id, "at":0}), false).unwrap();
+        assert_eq!(reply["stale"], true);
+        assert_eq!(select(&id).unwrap().pos, native_pos);
+        let opened = client.open(&id, false).unwrap();
+        assert_eq!(opened["at"], body[..native_pos].encode_utf16().count());
+    }
+
+    #[test]
     fn cursor_round_trip_through_multibyte_checkpoints() {
         let c = Cursor::new(String::new(), "аз📖𐐷é\u{301}".repeat(1500));
         let mut unit = 0;
-        for (byte, ch) in c.text.char_indices().step_by(127) {
-            unit = c.text[..byte].encode_utf16().count();
+        for (byte, ch) in c.text().char_indices().step_by(127) {
+            unit = c.text()[..byte].encode_utf16().count();
             assert_eq!(c.unit(byte), unit);
             assert_eq!(c.byte(unit), byte);
             assert_eq!(c.byte(unit + ch.len_utf16() - 1), byte);
             assert_eq!(c.unit(byte + ch.len_utf8() - 1), unit);
         }
         assert!(unit > 4096);
-        assert_eq!(c.byte(usize::MAX), c.text.len());
-        assert_eq!(c.unit(usize::MAX), c.text.encode_utf16().count());
+        assert_eq!(c.byte(usize::MAX), c.text().len());
+        assert_eq!(c.unit(usize::MAX), c.text().encode_utf16().count());
     }
 
     #[cfg(not(windows))]
@@ -895,7 +922,7 @@ mod tests {
         let folder = dir.path().join("аудио");
         fs::create_dir(&folder).unwrap();
         for n in [10, 2] {
-            fs::write(folder.join(format!("{n}.wav")), []).unwrap()
+            fs::write(folder.join(format!("{n}.wav")), [n]).unwrap()
         }
         let queue = app.tracks(vec![folder.clone()], false).unwrap();
         assert_eq!(queue["tracks"][0]["name"], "2");
@@ -910,6 +937,24 @@ mod tests {
         assert_eq!(rescan["tracks"][1]["time"], 7.5);
         assert_eq!(rescan["tracks"][1]["marks"], json!([7]));
         assert_eq!(rescan["allTracks"], false);
+        fs::rename(folder.join("2.wav"), folder.join("4.wav")).unwrap();
+        let cancel = app.scanning.clone();
+        app.notify = Box::new(move |_| {
+            cancel.store(0, Ordering::SeqCst);
+        });
+        assert!(app.tracks(vec![], true).is_err());
+        app.notify = Box::new(|_| {});
+        assert_eq!(app.tracks(vec![], false).unwrap()["tracks"][1]["name"], "2");
+        let linked = app.tracks(vec![], true).unwrap();
+        assert_eq!(linked["tracks"].as_array().unwrap().len(), 3);
+        assert_eq!(linked["tracks"][1]["name"], "4");
+        assert_eq!(linked["tracks"][1]["time"], 7.5);
+        assert_eq!(linked["tracks"][1]["marks"], json!([7]));
+        assert_eq!(linked["tracks"][1]["available"], true);
+        fs::rename(folder.join("4.wav"), folder.join("4.offline")).unwrap();
+        let offline = app.tracks(vec![], true).unwrap();
+        assert_eq!(offline["tracks"][1]["available"], false);
+        assert_eq!(offline["tracks"][1]["marks"], json!([7]));
         let floor = &rescan["folders"][0];
         app.run(
             json!({"action":"forgetAudio","index":0,"folder":floor}),

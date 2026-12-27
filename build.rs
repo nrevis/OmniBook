@@ -1,8 +1,13 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=icon.rc");
-    println!("cargo:rerun-if-changed=icon.ico");
+    let assets = if std::path::Path::new("icon.rc").exists() {
+        "."
+    } else {
+        ".."
+    };
+    println!("cargo:rerun-if-changed={assets}/icon.rc");
+    println!("cargo:rerun-if-changed={assets}/icon.ico");
     println!("cargo:rerun-if-env-changed=LLVM_RC");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -23,6 +28,7 @@ fn main() {
         rc.arg("/no-preprocess");
     }
     let status = rc
+        .current_dir(assets)
         .arg("/fo")
         .arg(&out)
         .arg("icon.rc")
