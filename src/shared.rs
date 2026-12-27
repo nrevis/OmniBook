@@ -1,4 +1,4 @@
-// A desktop window does not interpret TUI layout, voice assignments or OCR
+// A desktop window does not interpret TUI layout or OCR
 // regions. Preserve these structured values through catalog updates.
 pub type Settings = Value;
 pub mod region {
@@ -7,16 +7,29 @@ pub mod region {
 pub mod android {
     pub type Archive = serde_json::Value;
 }
-pub mod dialogue {
-    use super::*;
-    #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-    #[serde(transparent)]
-    pub struct Cast(Value);
-    impl Cast {
-        pub fn unused(&self) -> bool {
-            self.0.is_null()
+#[path = "core/voices.rs"]
+pub mod dialogue;
+#[path = "core/source_paths.rs"]
+pub mod source_paths;
+
+pub fn prefer_native() -> bool {
+    state_path().is_some_and(|p| p.with_file_name("native-start").is_file())
+}
+pub fn set_native(enabled: bool) -> io::Result<()> {
+    let path = state_path()
+        .ok_or_else(|| io::Error::other("Каталог недоступен"))?
+        .with_file_name("native-start");
+    if enabled {
+        fs::create_dir_all(path.parent().unwrap())?;
+        if !path.is_file() {
+            fs::File::create_new(path)?;
+        }
+    } else if let Err(e) = fs::remove_file(path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
         }
     }
+    Ok(())
 }
 pub mod typeset {
     use super::*;

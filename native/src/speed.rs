@@ -1,6 +1,10 @@
 //! Native speed reader. A monotonic deadline advances just one fixation:
 //! dropping a frame must never skip unread text. All jumps (including a click
 //! on a word below the focus point) stay in the document's UTF-8 byte space.
+#[path = "narration.rs"]
+mod narration;
+use crate::dialogue::{Cast, Script};
+pub(crate) use narration::Narration;
 #[path = "speed_cursor.rs"]
 mod cursor;
 #[path = "speed_settings.rs"]
@@ -27,6 +31,11 @@ enum Interlude {
 #[derive(Default)]
 pub(super) struct Speed {
     visible: bool,
+    roles: Option<(Arc<Script>, Cast)>,
+    speaker: String,
+    pub(super) edit_roles: bool,
+    role_wait: Option<f64>,
+    speech_rate: f32,
     panel: Option<usize>,
     config: Prefs,
     saved: Prefs,
@@ -51,6 +60,12 @@ pub(super) struct Speed {
 }
 
 impl Speed {
+    pub(super) fn roles(&mut self, script: Arc<Script>, cast: &Cast) {
+        self.roles = Some((script, cast.clone()));
+    }
+    pub(super) fn release_script(&mut self) {
+        self.roles = None;
+    }
     pub(super) fn active(&self) -> bool {
         self.visible
     }
@@ -106,6 +121,8 @@ impl Speed {
             self.pause_time = Some(now);
         }
         self.voice.stop();
+        self.role_wait = None;
+        self.speaker.clear();
         self.interlude = None;
     }
 
@@ -181,18 +198,31 @@ impl Speed {
             let start = self.focus.start;
             if self.voice.end <= start {
                 let limit = omni_book_core::byte_boundary(body, start.saturating_add(2048));
-                let end = cursor::sentence_end(&body[..limit], start);
-                if self
-                    .voice
-                    .start(&body[start..end], end, &self.config)
-                    .is_err()
+                let mut span = start..cursor::sentence_end(&body[..limit], start);
+                let (prefs, spoken) = if let Some((script, cast)) =
+                    self.roles.as_ref().filter(|(_, cast)| cast.enabled)
                 {
+                    let name = script.phrase(&mut span, cast);
+                    if !self.speaker.is_empty() && self.speaker != name && cast.gap_ms > 0 {
+                        self.role_wait = Some(now + f64::from(cast.gap_ms.min(1500)) / 1000.);
+                        self.due = self.role_wait.unwrap_or(now);
+                        self.speaker.clear();
+                        return;
+                    }
+                    self.speaker = name.into();
+                    narration::profile(&self.config, cast, name, &body[span.clone()])
+                } else {
+                    (self.config.clone(), body[span.clone()].to_owned())
+                };
+                self.speech_rate = prefs.narration_rate;
+                if self.voice.start(&spoken, span.end, &prefs).is_err() {
                     self.voice_failed(now);
                     return;
                 }
             }
+            self.focus.end = self.focus.end.min(self.voice.end);
             let count = body[self.focus.clone()].split_whitespace().count().max(1);
-            self.due = now + count as f64 / (3. * self.config.narration_rate as f64);
+            self.due = now + count as f64 / (3. * self.speech_rate.max(0.3) as f64);
         } else {
             let wpm = cursor::effective(&self.config, now - self.started.unwrap_or(now));
             self.due = now + cursor::delay(body, self.focus.clone(), &self.config, wpm);
@@ -206,7 +236,7 @@ impl Speed {
 
     fn span(&self, body: &str, at: usize) -> Range<usize> {
         if self.voice.enabled {
-            cursor::token(body, at).unwrap_or(body.len()..body.len())
+            cursor::word(body, at).unwrap_or(body.len()..body.len())
         } else {
             cursor::chunk(body, at, &self.config)
         }
@@ -229,6 +259,11 @@ impl Speed {
             return;
         }
         if now >= self.due {
+            if self.role_wait.take().is_some() {
+                self.schedule(body, now);
+                ctx.request_repaint();
+                return;
+            }
             if self.voice.enabled && self.interlude.is_none() && self.focus.end >= self.voice.end {
                 match self.voice.busy() {
                     Ok(true) => {
@@ -314,6 +349,15 @@ impl Speed {
         ctx.request_repaint();
     }
 
+    pub(super) fn return_from_roles(&mut self, ctx: &Context, body: &str, at: Option<usize>) {
+        let now = ctx.input(|i| i.time);
+        if at.is_some() {
+            self.close(now, ctx);
+        } else {
+            self.seek(body, self.focus.start, now);
+        }
+    }
+
     fn close(&mut self, now: f64, ctx: &Context) {
         if self.entered_fullscreen {
             self.panels(ctx, false);
@@ -349,6 +393,11 @@ impl Speed {
             return;
         }
         if self.panel.is_some() {
+            return;
+        }
+        if pressed(Key::G) {
+            self.pause(now);
+            self.edit_roles = true;
             return;
         }
         if pressed(Key::H) {
@@ -433,7 +482,19 @@ impl Speed {
                 self.history.clear();
             }
             if ui
-                .button("Скрыть панели")
+                .button("Диалоги")
+                .on_hover_text("Реплики и голоса · G")
+                .clicked()
+            {
+                self.pause(now);
+                self.edit_roles = true;
+            }
+            if ui
+                .button(if wide {
+                    "Скрыть панели"
+                } else {
+                    "Скрыть"
+                })
                 .on_hover_text("H · Двойной щелчок возвращает панели")
                 .clicked()
             {
@@ -765,6 +826,36 @@ impl Speed {
                             p.lower_segment_mode = Lower::Context;
                         }
                         render(ui, area, body, self.focus.clone(), &p, dark, false);
+                        if let Some((script, cast)) =
+                            self.roles.as_ref().filter(|(_, cast)| !cast.muted_colors)
+                        {
+                            if let Some(cue) = script.get(self.focus.start) {
+                                let name = cast.resolve(&cue.name);
+                                let slot = cast.color(name);
+                                if slot != 4
+                                    && name != crate::dialogue::AUTHOR
+                                    && area.height() >= 120.
+                                {
+                                    let color = if slot == 3 {
+                                        palette.focus
+                                    } else {
+                                        crate::roles::tint(slot, dark)
+                                    };
+                                    let label = ui.painter().layout_no_wrap(
+                                        name.chars().take(32).collect(),
+                                        FontId::proportional(16.),
+                                        color,
+                                    );
+                                    let y = area.top() + 8.;
+                                    ui.painter_at(area).galley(
+                                        pos2(area.center().x - label.size().x / 2., y),
+                                        label,
+                                        color,
+                                    );
+                                    // Keep the fixation point still at speaker changes.
+                                }
+                            }
+                        }
                         if preview {
                             let strip =
                                 Rect::from_min_max(pos2(r.left(), area.bottom()), r.right_bottom());
@@ -1173,6 +1264,18 @@ mod tests {
         };
         let _ = ctx.run(input, |ctx| speed.show(ctx, body, pos, false));
     }
+    #[test]
+    fn dialogue_dash_never_occupies_its_own_fixation() {
+        let s = "— Добрый вечер!\n—\nУтро";
+        let p = Prefs {
+            mode: Mode::Rsvp,
+            ..Default::default()
+        };
+        assert_eq!(&s[cursor::chunk(s, 0, &p)], "— Добрый");
+        assert_eq!(cursor::pivot(&["—", "Добрый"]).0, 1);
+        assert_eq!(&s[cursor::word(s, s.rfind('—').unwrap()).unwrap()], "—");
+    }
+
     #[test]
     fn panel_escapes_first_then_the_session_returns_to_a_valid_offset() {
         let ctx = Context::default();

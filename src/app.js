@@ -796,7 +796,7 @@ function library() {
   const heading = group === 0 ? 'Библиотека' : groups[group]
   const layouts = ['Обложки', 'Карточки', 'Список без обложек']
   root.innerHTML = `<div class="frame" id="desk"><aside>
-    <nav aria-label="Разделы">${sidebar()}</nav><div class="fill"></div><nav>${settingsButton('<span>Настройки</span>')}</nav></aside>
+    <nav aria-label="Разделы">${sidebar()}</nav><div class="fill"></div><nav>${button('shelf', '<span>Библиотека Rust</span>', 'layers', '', 'Библиотека и диалоги без WebKit') + settingsButton('<span>Настройки</span>')}</nav></aside>
     <section><div class="spread top"><div class="row">${button('rail', '', 'rail')}<h1>${heading}</h1><small id="count"></small></div>
     <div class="titlebar"><label class="panel search">${icon('search')}<input id="query" type="search" aria-label="Поиск" placeholder="Книга или автор"></label>
     ${button('refresh', '', 'refresh', 'outline', 'Обновить папки · F5') + button('add', '<span>Добавить</span>', 'plus', 'primary', 'Добавить')}</div></div>
@@ -1089,7 +1089,9 @@ function reader() {
       ? ''
       : button('chapter', '', 'menu', '', 'Оглавление') +
         button('search', '', 'search', '', 'Поиск в книге') +
-        button('speed', '<span>Скорочтение</span>', 'tempo', '', 'Скорочтение · R')) +
+        button('speed', '<span>Скорочтение</span>', 'tempo', '', 'Скорочтение · R') +
+        (['fb2', 'epub', 'txt', 'md', 'markdown'].includes(book.fmt)
+          ? button('tool:roles', '<span>Диалоги</span>', 'phones', '', 'Диалоги и голоса в Rust · G') : '')) +
     button('bookmark', '', 'badge', doc.marks.some((m) => m.at === at) ? 'on' : '', 'Закладка · B') +
     button('marks', '', 'notes', '', 'Закладки и заметки') +
     button('spread', '', 'book', paired ? 'on' : '', (paired ? 'Одна страница' : 'Разворот') + ' · D') +
@@ -1857,6 +1859,14 @@ async function act(action) {
       fmt = group = chosen = 0
       query = author = ''
       return library()
+    case 'shelf':
+      await call('launchShelf')
+      window.addEventListener('focus', () => {
+        if (mode === 'library' && !modal.open) call('library').then((data) => {
+          if (mode === 'library' && !modal.open) return accept(data)
+        }).catch(report)
+      }, { once: true })
+      return
     case 'rapid':
       return open(arg, true)
     case 'open':
@@ -2187,6 +2197,7 @@ document.onkeydown = (e) => {
         '-': 'rate:-10',
       }[k]
   } else if (k === 'b') a = 'bookmark'
+  else if (k === 'g' && el('[data-a="tool:roles"]')) a = 'tool:roles'
   else if (k === 'r' && doc.body) a = 'speed'
   else if (mode === 'reader' && !doc.graphic && pref.flow && ['arrowup', 'arrowdown'].includes(k)) {
     e.preventDefault()

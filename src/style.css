@@ -1733,6 +1733,7 @@ dialog .stack .palettes button {
 .reader .bar .outline:hover {
   background: var(--hover);
 }
+.reader .bar [data-a='tool:roles'],
 .reader .bar [data-a='speed'] {
   font-size: 14px;
   font-weight: 550;
@@ -1875,6 +1876,7 @@ dialog .stack .palettes button {
     gap: 4px;
     padding-bottom: 6px;
   }
+  .reader .bar [data-a='tool:roles'] span,
   .reader .bar [data-a='speed'] span {
     display: none;
   }

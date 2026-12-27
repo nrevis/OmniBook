@@ -1,9 +1,14 @@
 [package]
 name = "omni-book-core"
-version = "0.16.0"
+version = "0.17.0"
 license = "MIT"
 edition = "2021"
 rust-version = "1.89"
 
 [dependencies]
+base64 = "0.22"
 encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+percent-encoding = "2.3"
+roxmltree = "0.21"
+zip = { version = "6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

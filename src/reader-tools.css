@@ -79,6 +79,10 @@ dialog .stack .toolcheck input {
   width: 100%;
   resize: vertical;
 }
+::highlight(speaker-0) { background-color: rgba(68, 166, 144, .19); }
+::highlight(speaker-1) { background-color: rgba(100, 146, 224, .19); }
+::highlight(speaker-2) { background-color: rgba(217, 134, 72, .19); }
+::highlight(speaker-3) { background-color: color-mix(in srgb, var(--ink) 20%, transparent); }
 ::highlight(reader-quote) {
   background-color: color-mix(in srgb, var(--ink) 24%, transparent);
 }

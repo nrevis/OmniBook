@@ -1,6 +1,7 @@
 //! Layout-independent book content. Every persisted position is a byte offset
 //! into the same UTF-8 body, independent of wrapping, font and display mode.
 mod decode;
+pub mod formats;
 mod position;
 pub use decode::{decode_text, TEXT_LIMIT};
 pub use position::{byte_boundary, restore_position, search, TextIndex};

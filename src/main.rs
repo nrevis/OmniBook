@@ -24,8 +24,6 @@ include!("shared.rs");
 pub mod audio_shelf;
 mod library;
 mod protocol;
-#[path = "core/source_paths.rs"]
-pub mod source_paths;
 type Media = Arc<Mutex<HashMap<String, PathBuf>>>;
 
 #[cfg(windows)]
@@ -92,10 +90,39 @@ fn releases() -> io::Result<()> {
     Ok(())
 }
 
+fn reader_path() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name(if cfg!(windows) {
+        "omni-book-reader.exe"
+    } else {
+        "omni-book-reader"
+    }))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os().nth(1).as_deref() == Some(OsStr::new("--version")) {
         println!("Omni Book Desktop {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    let arg = std::env::args_os().nth(1);
+    let mut initial_book = if arg.as_deref() == Some(OsStr::new("--book")) {
+        std::env::args_os()
+            .nth(2)
+            .and_then(|v| v.into_string().ok())
+            .filter(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    } else {
+        None
+    };
+    if arg.is_none() && prefer_native() && std::env::var_os("OMNI_BOOK_SMOKE").is_none() {
+        let mut cmd = std::process::Command::new(reader_path()?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            eprintln!("Не удалось открыть библиотеку Rust · {}", cmd.exec());
+        }
+        #[cfg(not(unix))]
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
     }
     // Set the importer path once, before the event loop creates any threads.
     #[cfg(not(windows))]
@@ -242,8 +269,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if std::env::var_os("OMNI_BOOK_READER_SMOKE").is_some() {
                                 let _ = view.evaluate_script("window.testReader = true");
                             }
+                            if std::env::var_os("OMNI_BOOK_TEST_ROLES").is_some() {
+                                let _ = view.evaluate_script("window.testRoles = true");
+                            }
                             let _ = view.evaluate_script(include_str!("smoke.js"));
                         }
+                    }
+                    "library" if initial_book.is_some() => {
+                        let mut v = v;
+                        v["auto"] = json!(initial_book.take());
+                        let _ = tx.send(Some((v, vec![])));
                     }
                     "take" if dropping => {
                         dropping = false;

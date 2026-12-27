@@ -9,6 +9,8 @@ use std::ops::Range;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+#[path = "dialogues.rs"]
+mod dialogues;
 #[path = "notes.rs"]
 mod notes;
 #[path = "pages.rs"]
@@ -459,6 +461,8 @@ pub struct Reader {
     pictures: pictures::Pictures,
     notes: notes::Notes,
     speed: speed::Speed,
+    dialogues: dialogues::Dialogues,
+    to_shelf: bool,
     geometry: Option<(View, usize, f32)>,
     wheel: Wheel,
     turn: i32,
@@ -498,6 +502,8 @@ impl Reader {
             pictures: pictures::Pictures::new(&doc),
             notes: notes::Notes::default(),
             speed: speed::Speed::default(),
+            dialogues: Default::default(),
+            to_shelf: false,
             pages: pages::Pages::default(),
             geometry: None,
             wheel: Wheel::default(),
@@ -535,12 +541,18 @@ impl Reader {
     pub(crate) fn prepare_snapshot(&mut self, ctx: &Context, mode: &str) {
         match mode {
             "gallery" => self.pictures.open(self.position),
-            "speed" | "speed-settings" => {
+            "speed" | "speed-settings" | "speed-roles" => {
+                if mode == "speed-roles" {
+                    if let Some(c) = self.dialogues.first_cue() {
+                        self.position = c;
+                    }
+                }
                 self.begin_speed(ctx);
                 if mode == "speed-settings" {
                     self.speed.preview_settings();
                 }
             }
+            "roles" => self.open_dialogues(None),
             "notes" => self.notes.open_list(),
             "quote" => {
                 let pos = self.text().find("Утром").unwrap_or(0);
@@ -594,6 +606,7 @@ impl Reader {
         self.selection = 0..0;
         self.speed.start(ctx, &self.doc.body, self.position);
         self.speed.document(&self.doc);
+        self.dialogues.speed(&mut self.speed);
     }
 
     pub fn text(&self) -> &str {
@@ -741,7 +754,7 @@ impl Reader {
 
     fn toolbar(&mut self, ui: &mut Ui) {
         let available = ui.available_width();
-        let narrow = available < 660.;
+        let narrow = available < 785.;
         let compact = available < 885.;
         ui.spacing_mut().button_padding = vec2(9.0, 6.0);
         ui.spacing_mut().interact_size.y = 31.0;
@@ -751,11 +764,11 @@ impl Reader {
         ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         if !narrow
             && ui
-                .button("Открыть")
-                .on_hover_text("Выбрать книгу · Ctrl/⌘ O")
+                .button("Библиотека")
+                .on_hover_text("Вернуться к книгам · Esc   /   Открыть файл · Ctrl/⌘ O")
                 .clicked()
         {
-            self.open = true;
+            self.to_shelf = true;
         }
         let current = self.chapter();
         ui.menu_button(
@@ -853,6 +866,18 @@ impl Reader {
         .on_hover_text("Режим чтения · V / D");
         if narrow {
             ui.menu_button("Книга", |ui| {
+                if ui.button("Библиотека · Esc").clicked() {
+                    self.to_shelf = true;
+                    ui.close_menu();
+                }
+                if ui.button("Диалоги и голоса · G").clicked() {
+                    self.open_dialogues(None);
+                    ui.close_menu();
+                }
+                if ui.button("Слушать · L").clicked() {
+                    self.listen(ui.ctx());
+                    ui.close_menu();
+                }
                 if ui.button("Открыть…").clicked() {
                     self.open = true;
                     ui.close_menu();
@@ -880,6 +905,26 @@ impl Reader {
             .clicked()
         {
             self.begin_speed(ui.ctx());
+        }
+        if !narrow {
+            if ui
+                .button("Диалоги")
+                .on_hover_text("Персонажи, реплики и голоса · G")
+                .clicked()
+            {
+                self.open_dialogues(None);
+            }
+            if ui
+                .button(if self.dialogues.playing() {
+                    "Пауза"
+                } else {
+                    "Слушать"
+                })
+                .on_hover_text("Читать вслух с текущего места · L")
+                .clicked()
+            {
+                self.listen(ui.ctx());
+            }
         }
         let center = ui.max_rect().center();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1055,11 +1100,23 @@ impl Reader {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.finding {
                 self.finding = false;
-            } else {
+            } else if !self.selection.is_empty() {
                 self.selection = 0..0;
+            } else if self.dialogues.active() {
+                self.dialogues.stop();
+            } else if !ctx.memory(|m| m.any_popup_open()) && !ctx.wants_keyboard_input() {
+                self.to_shelf = true;
             }
         }
         if ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::G)) {
+            self.open_dialogues(None);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::L)) {
+            self.listen(ctx);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
@@ -1164,7 +1221,22 @@ impl Reader {
                 self.selection = 0..0;
             }
         }
+        if response.secondary_clicked() {
+            self.dialogues.cursor = response.interact_pointer_pos().map(hit);
+        }
         response.context_menu(|ui| {
+            if ui
+                .button(if self.selection.is_empty() {
+                    "Диалоги и голоса · G"
+                } else {
+                    "Назначить говорящего · G"
+                })
+                .clicked()
+            {
+                let cursor = self.dialogues.cursor.take();
+                self.open_dialogues(cursor);
+                ui.close_menu();
+            }
             if ui
                 .button(if self.selection.is_empty() {
                     "Заметка к месту · N"
@@ -1347,6 +1419,7 @@ impl Reader {
         self.viewport.style = Some(style);
         self.interact(ui, &response, &groups);
         let highlight = accent.gamma_multiply(0.28);
+        self.visible_text(&groups);
         let mut follow = None;
         for g in groups {
             if !g.clip.is_positive() {
@@ -1365,6 +1438,8 @@ impl Reader {
                     .paint(ui, &self.doc, g.block.start as usize, image, accent);
                 ui.set_clip_rect(clip);
             }
+            self.dialogues
+                .paint(&g, &painter, self.appearance.dark, &response, accent);
             if let Some(idx) = self.notes.highlight(
                 &g,
                 &painter,
@@ -1447,7 +1522,11 @@ impl Reader {
     }
 
     pub fn show(&mut self, ctx: &Context) {
-        if !self.pictures.is_open() && !self.speed.active() && !self.notes.active() {
+        if !self.pictures.is_open()
+            && !self.speed.active()
+            && !self.notes.active()
+            && !self.dialogues.open()
+        {
             self.keys(ctx);
         }
         let (paper, panel, ink, accent) = if self.appearance.dark {
@@ -1472,6 +1551,13 @@ impl Reader {
                 egui::Visuals::light()
             });
         }
+        if self.dialogues.open() {
+            self.dialogue_panel(ctx);
+            return;
+        }
+        if self.notes.active() || self.pictures.is_open() {
+            self.dialogues.pause();
+        }
         if self.speed.active() {
             self.speed.show(
                 ctx,
@@ -1479,7 +1565,12 @@ impl Reader {
                 &mut self.position,
                 self.appearance.dark,
             );
-            if !self.speed.active() {
+            if std::mem::take(&mut self.speed.edit_roles) {
+                self.speed.release_script();
+                self.open_dialogues(None);
+                ctx.request_repaint();
+            } else if !self.speed.active() {
+                self.speed.release_script();
                 self.go(self.position);
                 self.wheel = Wheel::default();
                 self.turn = 0;
@@ -1510,10 +1601,11 @@ impl Reader {
                     ui.horizontal(|ui| self.search_bar(ui));
                 }
             });
-        if self.notes.active() || self.speed.active() {
+        if self.notes.active() || self.speed.active() || self.dialogues.open() {
             ctx.request_repaint();
         }
         self.save_appearance(ctx);
+        self.listen_bar(ctx, frame);
         egui::TopBottomPanel::bottom("progress")
             .frame(frame)
             .show(ctx, |ui| {
@@ -1553,6 +1645,43 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialogue_shortcut_returns_to_the_same_book_even_after_speed_mode() {
+        let ctx = Context::default();
+        let body = "Глава 1\n— Кто здесь? — спросила Анна.\n— Свои! — ответил Олег.\n";
+        let doc = Document::plain(body.as_bytes().to_vec(), true).unwrap();
+        let cast = crate::dialogue::Cast {
+            enabled: true,
+            ..Default::default()
+        };
+        let script = crate::dialogue::Script::parse(&doc.body, &cast);
+        assert!(script.cues.len() >= 2);
+        let mut reader = Reader::from_context(&ctx, "Пример".into(), doc, 0);
+        reader.set_script(script, cast, false);
+        for width in [420., 990.] {
+            for k in [
+                Key::R,
+                Key::G,
+                Key::Escape,
+                Key::Escape,
+                Key::G,
+                Key::Escape,
+            ] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events: vec![key(k)],
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 420.))),
+                        ..Default::default()
+                    },
+                    |ctx| reader.show(ctx),
+                );
+                assert_eq!(reader.dialogues.open(), k == Key::G);
+                assert!(!reader.take_back());
+            }
+        }
+        assert_eq!(reader.text(), body.trim_end());
+    }
 
     #[test]
     fn appearance_is_saved_on_change_and_survives_write_errors_in_session() {

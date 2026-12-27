@@ -1,4 +1,5 @@
 use super::*;
+use omni_book_core::formats;
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::process::{Command, Stdio};
@@ -274,6 +275,10 @@ type SourceParagraph = (String, bool, Vec<(String, String)>);
 #[serde(default)]
 pub struct Data {
     pub info: Info,
+    pub description: String,
+    pub language: String,
+    pub publisher: String,
+    pub year: String,
     pub paragraphs: Vec<SourceParagraph>,
     pub blocks: Vec<(usize, String)>,
     pub images: Vec<(usize, String, String)>,
@@ -282,7 +287,68 @@ pub struct Data {
     pub members: Vec<String>,
     pub flux: Option<android::Archive>,
 }
+
+pub(super) fn read_native(
+    b: &Book,
+    path: &Path,
+    dir: &Path,
+    mode: formats::Mode,
+    cover_only: bool,
+) -> Result<Data, String> {
+    let book = formats::read(path, &b.format(), mode)?;
+    if let Some(png) = book.cover {
+        let thumb = dir.join("cover.png");
+        if cover_only {
+            fs::write(thumb, png).map_err(|e| e.to_string())?;
+        } else if let Some(dest) = b.cover().filter(|p| !p.exists()) {
+            if fs::write(&thumb, png).is_ok() {
+                let _ = cache_cover(&dest, &thumb);
+            }
+        }
+    }
+    Ok(Data {
+        info: Info {
+            title: book.title,
+            author: book.author,
+            series: book.series,
+            number: book.number,
+        },
+        description: book.description,
+        publisher: book.publisher,
+        language: book.language,
+        year: book.year,
+        paragraphs: book.paragraphs,
+        blocks: book.blocks,
+        images: book.images,
+        targets: book.targets,
+        ..Default::default()
+    })
+}
+
 pub fn helper(b: &Book, action: &str, dir: &Path) -> Result<Data, String> {
+    if action == "list" {
+        return Ok(Data {
+            members: formats::book_members(&b.path)?,
+            ..Default::default()
+        });
+    }
+    if matches!(b.format().as_str(), "fb2" | "epub") {
+        let mode = match action {
+            "info" | "cover" => Some(formats::Mode::Metadata),
+            "text" => Some(formats::Mode::Text),
+            "rich-text" => Some(formats::Mode::Illustrated),
+            "unpack" if !b.member.is_empty() => {
+                let data = formats::read_member(&b.path, &b.member)?;
+                fs::write(dir.join(format!("entry.{}", b.format())), data)
+                    .map_err(|e| e.to_string())?;
+                return Ok(Data::default());
+            }
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            return read_native(b, &resolve(b, dir)?, dir, mode, action == "cover");
+        }
+    }
     #[cfg(windows)]
     let python = std::env::current_exe()
         .ok()
@@ -650,7 +716,11 @@ fn prepare(mut b: Book) -> Option<Book> {
     let path = if let Some(dir) = &dir {
         if !b.only_text() {
             if let Ok(data) = helper(&b, "info", dir.path()) {
-                b.info = data.info
+                b.info = data.info;
+                b.publisher = data.publisher;
+                b.language = data.language;
+                b.year = data.year;
+                b.description = data.description;
             }
         }
         resolve(&b, dir.path()).ok()?

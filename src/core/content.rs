@@ -41,7 +41,15 @@ pub fn read_with_media(
             Some(index) => index,
             None => helper(b, "text", dir)?,
         },
-        "epub" | "fb2" if illustrations => helper(b, "rich-text", dir)?,
+        "epub" | "fb2" => {
+            use omni_book_core::formats::Mode;
+            let mode = if illustrations {
+                Mode::Illustrated
+            } else {
+                Mode::Text
+            };
+            catalog::read_native(b, file, dir, mode, false)?
+        }
         _ => helper(b, "text", dir)?,
     };
     omni_book_core::Document::from_paragraphs(

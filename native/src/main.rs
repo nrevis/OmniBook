@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 include!("../../src/shared.rs");
+mod roles;
+mod shelf;
 mod ui;
 
 enum Request {
@@ -22,6 +24,7 @@ enum Request {
 struct Loaded {
     book: Book,
     document: omni_book_core::Document,
+    script: dialogue::Script,
     saved: Option<ReadingPoint>,
 }
 
@@ -59,6 +62,7 @@ fn load(request: Request) -> Result<Loaded, String> {
     }
     let saved = existing.then(|| (&book).into());
     Ok(Loaded {
+        script: dialogue::Script::parse(&text.body, &book.cast),
         book,
         document: text.with_info(()),
         saved,
@@ -83,6 +87,29 @@ impl Session {
             previous: position,
             stale: false,
         }
+    }
+
+    fn save_cast(&mut self, text: &str, position: usize, cast: &dialogue::Cast) -> io::Result<()> {
+        if self.saved.is_none() {
+            self.store(text, position, false)?;
+        }
+        let mut result = Err(io::Error::other("Книга уже удалена"));
+        update(|rows| {
+            if let Some(book) = rows.iter_mut().find(|row| row.same(&self.book)) {
+                if book.cast != self.book.cast {
+                    self.book.cast.clone_from(&book.cast);
+                    result = Err(io::Error::other(
+                        "Голоса изменились в другом окне. Настройки перечитаны. Повторите правку.",
+                    ));
+                } else {
+                    book.cast.clone_from(cast);
+                    result = Ok(());
+                }
+            }
+        })?;
+        result?;
+        self.book.cast.clone_from(cast);
+        Ok(())
     }
 
     fn annotate(&mut self, text: &str, position: usize, edit: ui::Change) -> io::Result<()> {
@@ -159,6 +186,8 @@ type Pending = mpsc::Receiver<Result<Loaded, String>>;
 #[derive(Default)]
 struct App {
     active: Option<(Session, ui::Reader)>,
+    shelf: shelf::Shelf,
+    show_roles: bool,
     pending: Option<Pending>,
     error: String,
     #[cfg(debug_assertions)]
@@ -199,6 +228,7 @@ impl App {
             Ok(Loaded {
                 book,
                 document,
+                script,
                 saved,
             }) => {
                 let position =
@@ -206,6 +236,11 @@ impl App {
                 let name = book.title();
                 let mut reader = ui::Reader::from_context(ctx, name.clone(), document, position);
                 reader.set_marks(&book.marks);
+                reader.set_script(
+                    script,
+                    book.cast.clone(),
+                    std::mem::take(&mut self.show_roles),
+                );
                 let session = Session::new(book, saved, position);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} · Rust")));
                 self.active = Some((session, reader));
@@ -232,12 +267,28 @@ impl eframe::App for App {
             });
             return;
         }
-        let mut choose = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
+        let mut choose = false;
+        let mut back = false;
         if let Some((session, reader)) = &mut self.active {
             if ctx.input(|i| i.viewport().close_requested()) && reader.block_close() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
             reader.show(ctx);
+            if let Some((cast, text, position)) = reader.edited_cast() {
+                if let Err(e) = session.save_cast(text, position, cast) {
+                    reader.reset_cast(session.book.cast.clone(), e.to_string());
+                }
+            }
+            if reader.take_back() && !reader.block_close() {
+                if session.stale {
+                    back = true;
+                } else {
+                    match session.store(reader.text(), reader.position(), false) {
+                        Ok(()) => back = true,
+                        Err(e) => reader.notice(e.to_string()),
+                    }
+                }
+            }
             if let Some(change) = reader.take_change() {
                 let result = session.annotate(reader.text(), reader.position(), change);
                 if result.is_ok() {
@@ -275,30 +326,41 @@ impl eframe::App for App {
                     ctx.request_repaint_after(delay.saturating_sub(session.last_change.elapsed()));
                 }
             }
-        } else {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.add_space((ui.available_height() * 0.4 - 40.).max(10.));
-                ui.vertical_centered(|ui| {
-                    ui.heading("Чтение на Rust");
-                    ui.add_space(12.);
-                    ui.label("Перетащите сюда TXT, Markdown, EPUB или FB2");
-                    ui.add_space(20.);
-                    choose |= ui
-                        .add_sized([170., 38.], egui::Button::new("Открыть книгу…"))
-                        .clicked();
-                    if !self.error.is_empty() {
-                        ui.add_space(16.);
-                        ui.colored_label(ui.visuals().error_fg_color, &self.error);
-                    }
-                });
-            });
+        } else if let Some(request) = self.shelf.show(ctx, &self.error) {
+            self.open(ctx, request);
+            return;
         }
+        if back {
+            self.active = None;
+            self.shelf.reload();
+            self.error.clear();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title("Библиотека".into()));
+            ctx.request_repaint();
+            return;
+        }
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+        });
         let path = if choose {
             rfd::FileDialog::new()
                 .add_filter("Книги", &["txt", "md", "markdown", "fb2", "epub"])
                 .pick_file()
+        } else if dropped.is_empty() {
+            None
+        } else if self.active.is_none() {
+            self.shelf.import(dropped, ctx);
+            None
+        } else if dropped.len() == 1 && dropped[0].is_file() {
+            dropped.into_iter().next()
         } else {
-            ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
+            if let Some((_, r)) = &mut self.active {
+                r.notice("Для добавления папок или нескольких книг вернитесь в библиотеку".into());
+            }
+            None
         };
         if let Some(path) = path {
             if !self.active.as_mut().is_some_and(|(_, r)| r.block_close()) {
@@ -371,7 +433,11 @@ impl App {
                     reader.text().len()
                 );
             } else {
-                eprintln!("READER ERROR {}", self.error);
+                if self.error.is_empty() {
+                    println!("SHELF OK");
+                } else {
+                    eprintln!("READER ERROR {}", self.error);
+                }
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -381,12 +447,14 @@ impl App {
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
-    let request = match args.next() {
+    let first = args.next();
+    let show_roles = first.as_deref() == Some(OsStr::new("--roles"));
+    let request = match first {
         Some(v) if v == "--version" => {
             println!("Omni Book Reader {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some(v) if v == "--book" => args
+        Some(v) if v == "--book" || show_roles => args
             .next()
             .and_then(|id| id.into_string().ok())
             .map(Request::Id),
@@ -412,10 +480,13 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Чтение на Rust",
+        "Библиотека",
         options,
         Box::new(move |cc| {
-            let mut app = App::default();
+            let mut app = App {
+                show_roles,
+                ..App::default()
+            };
             if let Some(request) = request {
                 app.open(&cc.egui_ctx, request);
             }
@@ -435,12 +506,58 @@ mod tests {
         (dir, file)
     }
     #[test]
+    fn native_launch_is_reversible_and_never_touches_books() {
+        let (_dir, _path) = fixture();
+        assert!(!prefer_native());
+        set_native(true).unwrap();
+        assert!(prefer_native());
+        set_native(false).unwrap();
+        assert!(!prefer_native());
+        assert!(!state_path().unwrap().exists());
+    }
+    #[test]
+    fn changes_to_cast_do_not_overwrite_other_readers() {
+        let (_dir, path) = fixture();
+        let data = load(Request::File(path)).unwrap();
+        let text = &data.document.body;
+        let mut session = Session::new(data.book, data.saved, 0);
+        let mut cast = dialogue::Cast {
+            enabled: true,
+            ..Default::default()
+        };
+        cast.assign(text, 0.."Глава".len(), Some("Саша".into()))
+            .unwrap();
+        session.save_cast(text, 0, &cast).unwrap();
+        let id = identity(&session.book);
+        let other = load(Request::Id(id.clone())).unwrap();
+        assert_eq!(other.script.get(0).unwrap().name, "Саша");
+        update(|rows| {
+            rows[0].groups.push("Детям".into());
+            rows[0].pos = "Глава".len();
+        })
+        .unwrap();
+        cast.gap_ms = 300;
+        session.save_cast(text, 0, &cast).unwrap();
+        update(|rows| {
+            rows[0].cast.gap_ms = 500;
+        })
+        .unwrap();
+        assert!(session.save_cast(text, 0, &cast).is_err());
+        let latest = load(Request::Id(id)).unwrap();
+        assert_eq!(latest.book.cast.gap_ms, 500);
+        assert_eq!(latest.book.pos, "Глава".len());
+        assert_eq!(latest.book.groups, ["Детям"]);
+        assert_eq!(session.book.cast, latest.book.cast);
+    }
+
+    #[test]
     fn native_round_trip_and_concurrent_metadata_preserve_position_and_marks() {
         let (_dir, path) = fixture();
         let Loaded {
             book,
             document,
             saved,
+            ..
         } = load(Request::File(path)).unwrap();
         let id = identity(&book);
         let mut session = Session::new(book, saved, 0);

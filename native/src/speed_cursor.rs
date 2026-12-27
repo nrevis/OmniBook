@@ -169,10 +169,14 @@ pub(super) fn pivot(words: &[&str]) -> (usize, usize) {
     let index = lengths
         .iter()
         .enumerate()
-        .min_by_key(|(_, len)| {
+        .min_by_key(|(i, len)| {
             let d = (2 * x + **len).abs_diff(mid);
             x += **len + 1;
-            d
+            if words[*i].contains(char::is_alphanumeric) {
+                d
+            } else {
+                usize::MAX
+            }
         })
         .map_or(0, |(i, _)| i);
     let word = words[index];
@@ -228,8 +232,21 @@ fn count(body: &str, pos: usize, p: &Prefs) -> usize {
     target.clamp(2, 7)
 }
 
+/// A standalone dialogue dash is punctuation attached to the following
+/// word. Never borrow the start of the next paragraph for it.
+pub(super) fn word(body: &str, pos: usize) -> Option<Range<usize>> {
+    let mut s = token(body, pos)?;
+    if matches!(&body[s.clone()], "—" | "–" | "-" | "«" | "“" | "„") && !newline(body, s.end)
+    {
+        if let Some(next) = token(body, s.end) {
+            s.end = next.end;
+        }
+    }
+    Some(s)
+}
+
 pub(super) fn chunk(body: &str, pos: usize, p: &Prefs) -> Range<usize> {
-    let Some(mut out) = token(body, pos) else {
+    let Some(mut out) = word(body, pos) else {
         return body.len()..body.len();
     };
     let target = count(body, out.start, p);

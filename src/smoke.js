@@ -254,8 +254,10 @@
     if (window.testReader && fixture) {
       await open(fixture.id)
       await act('tool:menu')
+      assert(el('.bar [data-a="tool:roles"]'), 'dialogue shortcut')
       assert(el('dialog [data-a="tool:native"]'), 'native reader action')
-      await act('tool:native')
+      assert(el('dialog [data-a="tool:roles"]'), 'native dialogue action')
+      await act(window.testRoles ? 'tool:roles' : 'tool:native')
       assert(mode === 'library', 'yield to native reader')
       for (let i = 0; i < 80; i++) {
         const updated = await call('library')

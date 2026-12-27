@@ -89,6 +89,31 @@ impl Cursor {
     fn unit(&self, n: usize) -> usize {
         self.index.unit(n)
     }
+    fn dialogue_spans(&self, b: &Book) -> Value {
+        if b.cast.muted_colors || !native_format(b) {
+            return Value::Array(Vec::new());
+        }
+        let script = dialogue::Script::parse(self.text(), &b.cast);
+        Value::Array(
+            script
+                .cues
+                .iter()
+                .filter_map(|cue| {
+                    let name = b.cast.resolve(&cue.name);
+                    let slot = b.cast.color(name);
+                    if name == dialogue::AUTHOR || slot == 4 {
+                        return None;
+                    }
+                    Some(json!([
+                        self.unit(cue.span.start),
+                        self.unit(cue.span.end),
+                        slot
+                    ]))
+                })
+                .collect(),
+        )
+    }
+
     fn marks(&self, b: &Book) -> Value {
         Value::Array(
             b.marks
@@ -289,6 +314,7 @@ impl Library {
                 .map(|(from, png, alt)| json!([c.unit(from), png, alt]))
                 .collect(),
         );
+        out["dialogues"] = c.dialogue_spans(b);
         out["body"] = json!(c.text());
         self.current = Some(c);
         Ok(out)
@@ -602,7 +628,27 @@ impl Library {
         match action {
             "speedGet" => speed_settings(None),
             "speedSet" => speed_settings(Some(&v["value"])),
-            "library" => self.list(),
+            "library" => {
+                let mut list = self.list()?;
+                if let Some(id) = v["auto"].as_str() {
+                    if list["books"]
+                        .as_array()
+                        .is_some_and(|books| books.iter().any(|b| b["id"] == id))
+                    {
+                        list["auto"] = json!(id);
+                    } else {
+                        list["notice"] = json!("Книга больше не в библиотеке");
+                    }
+                }
+                Ok(list)
+            }
+            "launchShelf" => {
+                let mut child = std::process::Command::new(reader_path()?).spawn()?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                Ok(Value::Null)
+            }
             "refresh" => self.import(sources()?.load()?),
             "folder" | "books" => self.import(paths),
             "drop" => {
@@ -636,13 +682,13 @@ impl Library {
                 }
                 // Only pass the catalog identity of the current text. The page
                 // cannot choose an executable, a path or a command-line flag.
-                let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) {
-                    "omni-book-reader.exe"
+                let flag = if v["roles"] == true {
+                    "--roles"
                 } else {
-                    "omni-book-reader"
-                });
-                let mut child = std::process::Command::new(exe)
-                    .args(["--book", id])
+                    "--book"
+                };
+                let mut child = std::process::Command::new(reader_path()?)
+                    .args([flag, id])
                     .spawn()?;
                 std::thread::spawn(move || {
                     let _ = child.wait();
@@ -782,6 +828,16 @@ fn bundled_page(exe: PathBuf, path: &Path, target: &Path, n: u32) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn classic_dialogue_ranges_use_utf16_and_respect_color_preferences() {
+        let c = Cursor::new("x".into(), "👋\n— Кто здесь? — спросила Анна.".into());
+        let mut b = Book::new("Тест.txt".into());
+        b.cast.roles.entry("Анна".into()).or_default().color = Some(2);
+        let end = "👋\n— Кто здесь?".encode_utf16().count();
+        assert_eq!(c.dialogue_spans(&b), json!([[3, end, 2]]));
+        b.cast.muted_colors = true;
+        assert_eq!(c.dialogue_spans(&b), json!([]));
+    }
     #[test]
     fn shared_speed_profile_round_trip_does_not_replace_valid_settings_on_error() {
         let dir = tempfile::tempdir().unwrap();

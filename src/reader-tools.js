@@ -243,6 +243,8 @@
     quoteOverlays.clear()
     const colors = new Map()
     const rules = []
+    const cues = doc?.dialogues || []
+    const roles = new Map()
     for (const block of document.querySelectorAll('.sheet [data-at]')) {
       const src = block.source,
         node = block.firstChild
@@ -251,6 +253,29 @@
         let i = pos - src.offset
         for (const [gap, len] of src.gaps) if (gap < pos) i -= len
         return Math.max(0, Math.min(i, node.length))
+      }
+      // Each visible block performs one binary search, including during
+      // backwards scrolling. The source indices are UTF-16 offsets from Rust.
+      let lo = 0, hi = cues.length
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (cues[mid][1] <= src.offset) lo = mid + 1
+        else hi = mid
+      }
+      for (let i = lo; i < cues.length && cues[i][0] < src.stop; i++) {
+        const [start, end, slot] = cues[i]
+        if (!roles.has(slot)) {
+          const key = 'speaker-' + slot
+          const overlay = new Highlight()
+          overlay.priority = -1
+          roles.set(slot, overlay)
+          quoteOverlays.add(key)
+          CSS.highlights.set(key, overlay)
+        }
+        const range = document.createRange()
+        range.setStart(node, offset(start))
+        range.setEnd(node, offset(end))
+        roles.get(slot).add(range)
       }
       for (const m of list) {
         if (m.at >= src.stop) break
@@ -354,7 +379,7 @@
             : '') +
           (doc.body ? cmd('voice', speaking ? 'Озвучка · читаю' : 'Читать вслух', 'phones') : '') +
           (doc.body && ['fb2', 'epub', 'txt', 'md', 'markdown'].includes(book.fmt)
-            ? cmd('native', 'Читать в Rust · эксперимент', 'layers')
+            ? cmd('native', 'Читать в Rust', 'layers') + cmd('roles', 'Диалоги и голоса · Rust', 'phones')
             : '') +
           cmd('card', 'Карточка и коллекции', 'box') +
           (refs.length
@@ -509,6 +534,7 @@
         return saveQuote(true)
       case 'menu':
         return speaking ? stopVoice() : more()
+      case 'roles':
       case 'native': {
         if (mode !== 'reader' || !doc?.body) return
         const currentBook = book
@@ -516,7 +542,7 @@
         await saveActive()
         if (book !== currentBook || mode !== 'reader') return
         await speedTools.load()
-        await call('launchReader', { id: currentBook.id })
+        await call('launchReader', { id: currentBook.id, roles: key === 'roles' })
         if (book !== currentBook || mode !== 'reader') return
         clearTimeout(saver)
         library()
