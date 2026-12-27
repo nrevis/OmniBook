@@ -68,87 +68,239 @@ def first(root, kind):
     return next((plain(n)[:300] for n in root.iter() if tag(n) == kind), "")
 
 
-def emit(text, heading=False, links=()):
+# Block styles are side data. They never add Markdown to the text used by
+# positions, quote ranges, speech, search and speed reading.
+blocks = {}
+images = []
+skip = {"head", "script", "binary", "svg", "video", "audio", "iframe", "object", "form"}
+inline_tags = {"b", "i", "em", "span", "a", "strong", "br", "u", "sup", "sub", "s", "small",
+               "mark", "tt", "q", "abbr", "emphasis", "strikethrough", "img", "image"}
+
+
+def reserve(length):
     global size
-    text = re.sub(r"\s+([,.;:!?…»)])", r"\1", " ".join(text.split()))
-    if text and paragraphs and re.fullmatch(r"[,.;:!?…»)]+", text):
-        paragraphs[-1][0] += text
-        return
+    size += length
+    if size > 12000000 or len(paragraphs) > 300000:
+        raise ValueError("Текст превышает лимит в 12 млн знаков или 300 тысяч абзацев")
+
+
+def emit(text, heading=False, links=(), role=""):
+    if role != "code":
+        # Ellipses can also *start* a line of dialogue. Keep its separator.
+        text = " ".join(text.split()).replace(". . .", "...")
+        text = re.sub(r" (?=[,;:!?»)]|\.(?!\.\.))", "", text)
     if not text:
         return
-    size += len(text)
-    if size > 12000000 or len(paragraphs) >= 300000:
-        raise ValueError("Текст превышает лимит в 12 млн знаков или 300 тысяч абзацев")
+    # Keep a scene break on its own line, including the spaced form ". . .".
+    if (paragraphs and not heading and not role and not links and "..." not in text
+            and re.fullmatch(r"[,.;:!?»)]+", text) and not paragraphs[-1][1]
+            and len(paragraphs) - 1 not in blocks):
+        reserve(len(text))
+        paragraphs[-1][0] += text
+        return
+    if role and role != "item":
+        blocks[len(paragraphs)] = role
     paragraphs.append([text, heading, list(links)])
+    reserve(len(text))
 
 
-def walk(node, base, depth=0):
+def href(node):
+    return next((v for k, v in node.attrib.items() if k.rsplit("}", 1)[-1] == "href"), "")
+
+
+class Illustrations:
+    """Only locally referenced, re-encoded rasters leave the helper."""
+    def __init__(self):
+        self.archive = None
+        self.binaries = {}
+        self.source_bytes = 24 * MiB
+        self.remaining = 3 * MiB
+        self.pixels = 36_000_000
+        self.attempts = 48
+
+    def add(self, node, base):
+        if (action != "rich-text" or self.attempts <= 0 or len(images) >= 30 or not self.source_bytes
+                or self.remaining < 512 or self.pixels <= 0):
+            return
+        self.attempts -= 1
+        src = node.get("src") or href(node)
+        if not src or len(src) > 2048:
+            return
+        try:
+            limit = min(5 * MiB, self.source_bytes)
+            if self.archive is not None:
+                name = ref(base, src).partition("#")[0]
+                data = read(self.archive, name, limit)
+            else:
+                if not src.startswith("#"):
+                    return
+                raw = self.binaries[src[1:]]
+                if len(raw) > limit * 3 // 2:
+                    return
+                data = base64.b64decode(raw)
+                if len(data) > limit:
+                    return
+            self.source_bytes -= len(data)
+            from PIL import Image, ImageOps
+            with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "GIF", "WEBP")) as img:
+                pixels = img.width * img.height
+                if max(img.size) > 8192 or pixels > min(10_000_000, self.pixels):
+                    return
+                self.pixels -= pixels
+                img.thumbnail((1024, 1024))
+                raster = ImageOps.exif_transpose(img).convert("RGBA")
+            raster.info.clear()
+            for edge in (1024, 512, 256):
+                raster.thumbnail((edge, edge))
+                buf = io.BytesIO()
+                raster.save(buf, format="PNG")
+                if buf.tell() <= min(self.remaining, MiB):
+                    self.remaining -= buf.tell()
+                    src = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+                    alt = (node.get("alt") or node.get("title") or "")[:240]
+                    images.append([len(paragraphs), src, alt])
+                    return
+        except Exception:
+            # Unsupported or broken artwork must not make the text unreadable.
+            return
+
+
+art = Illustrations()
+
+
+def style(node, kind, inherited):
+    if kind in {"poem", "stanza", "v"}:
+        return "verse"
+    if kind in {"pre", "code"}:
+        return "code"
+    if kind in {"cite", "epigraph", "blockquote", "text-author", "date"}:
+        return "verse" if inherited == "verse" else "quote"
+    if node.attrib:
+        names = " ".join(v for k, v in node.attrib.items() if k.rsplit("}", 1)[-1] in {"class", "type"})
+        if re.search(r"(?:^|[\s_-])(?:poem|poetry|verse|stanza)(?:$|[\s_-])", names, re.I):
+            return "verse"
+    if kind == "p" and len(node) == 1 and tag(node[0]) == "code" and not (
+            (node.text or "").strip() or (node[0].tail or "").strip()):
+        return "code"
+    return inherited
+
+
+def anchor(node, base):
+    if node.get("id"):
+        targets[base + "#" + node.get("id")] = len(paragraphs)
+
+
+def inline(node, base, depth, links):
+    """Stream visible inline text. A None token ends a line or block."""
     if depth > 80:
         raise ValueError("Слишком глубокая вложенность XML")
     kind = tag(node)
-    if kind in {"head", "style", "script", "binary", "svg", "image", "img", "video", "audio", "iframe", "object", "form"}:
+    # A FictionBook <style> holds visible text, an XHTML <style> holds CSS.
+    if kind in skip or (kind == "style" and base):
         return
-    if node.get("id"):
-        targets[base + "#" + node.get("id")] = len(paragraphs)
+    anchor(node, base)
+    if kind in {"img", "image"}:
+        art.add(node, base)
+        return
+    if kind == "br":
+        yield None
+        return
+    if kind == "a" and href(node):
+        try:
+            links.append((plain(node)[:120], ref(base, href(node))))
+        except ValueError:
+            pass
+    if node.text:
+        yield node.text
+    for part in node:
+        yield from inline(part, base, depth + 1, links)
+        if tag(part) in {"p", "div", "v"}:
+            yield None
+        if part.tail:
+            yield part.tail
+
+
+def row(node, base, depth):
+    cells, links = [], []
+    head = False
+    for part in node:
+        if tag(part) not in {"td", "th"}:
+            continue
+        chunks = inline(part, base, depth + 1, links)
+        cells.append(" ".join("".join(c if c is not None else " " for c in chunks).split()))
+        head |= tag(part) == "th"
+    if any(cells):
+        emit(" │ ".join(cells), False, links, "table-head" if head else "table")
+
+
+def walk(node, base, depth=0, role=""):
+    if depth > 80:
+        raise ValueError("Слишком глубокая вложенность XML")
+    kind = tag(node)
+    if kind in skip or (kind == "style" and base):
+        return
+    anchor(node, base)
+    if kind in {"img", "image"}:
+        art.add(node, base)
+        return
+    if kind == "tr":
+        row(node, base, depth)
+        return
     heading = kind in {"title", "subtitle", "h1", "h2", "h3", "h4", "h5", "h6"}
+    role = "" if heading else style(node, kind, role)
     if kind in {"ol", "ul"}:
         def ordinal(raw, default):
             return int(raw) if raw and re.fullmatch(r"-?\d{1,8}", raw) else default
-        index = ordinal(node.get("start"), 1)
+        reverse = "reversed" in node.attrib
+        index = ordinal(node.get("start"), sum(tag(c) == "li" for c in node) if reverse else 1)
         for child in node:
             if tag(child) != "li":
-                walk(child, base, depth + 1)
+                walk(child, base, depth + 1, role)
                 continue
             index = ordinal(child.get("value"), index)
             marker = f"{index}." if kind == "ol" else "•"
-            index += 1
-            # Keep each item and its nested list separate, including <li><p>…</p>.
+            index += -1 if reverse else 1
             start = len(paragraphs)
-            if child.get("id"):
-                targets[base + "#" + child.get("id")] = start
-            inline = ET.Element("p")
-            inline.text = child.text
-            for part in child:
-                if tag(part) in {"ol", "ul", "p", "div"}:
-                    walk(inline, base, depth + 1)
-                    walk(part, base, depth + 1)
-                    inline = ET.Element("p")
-                    inline.text = part.tail
-                else:
-                    inline.append(part)
-            walk(inline, base, depth + 1)
-            if len(paragraphs) > start:
+            # Only the first paragraph gets the marker. In particular a
+            # wrapper <li><ul>…</ul></li> must not produce "1. • …".
+            walk(child, base, depth + 1, "item")
+            if len(paragraphs) > start and blocks.get(start) != "list":
+                reserve(len(marker) + 1)
                 paragraphs[start][0] = marker + " " + paragraphs[start][0]
+                blocks[start] = "list"
         return
-    if heading or kind in {"p", "v", "pre", "li", "td", "th", "text-author"} or (
-        kind == "div" and all(tag(n) in {"b","i","em","span","a","strong","br","u","sup","sub"} for n in node)
-    ):
-        links = []
-        for n in node.iter():
-            if tag(n) in {"a", "span"} and n.get("id"):
-                targets[base + "#" + n.get("id")] = len(paragraphs)
-            if tag(n) == "a":
-                href = next((v for k, v in n.attrib.items() if k.endswith("href")), "")
-                if href:
-                    try:
-                        links.append((plain(n)[:120], ref(base, href)))
-                    except ValueError:
-                        pass
-        value = " ".join(plain(n) for n in node) if kind == "title" and len(node) else plain(node)
-        if any(tag(n) == "br" for n in node.iter()):
-            for n in node.iter():
-                if tag(n) == "br":
-                    n.tail = "\n" + (n.tail or "")
-            for line in "".join(node.itertext()).splitlines():
-                emit(line, heading, links)
-                links = []
+    links, chunks = [], []
+
+    def flush():
+        text = "".join(chunks)
+        if role == "code":
+            for line in text.split("\n"):
+                emit(line, heading, links, role)
+                links.clear()
         else:
-            emit(value, heading, links)
-        return
-    emit(node.text or "")
-    for child in node:
-        walk(child, base, depth + 1)
-        emit(child.tail or "")
+            emit(text, heading, links, role)
+        chunks.clear()
+        links.clear()
+
+    if node.text:
+        chunks.append(node.text)
+    for part in node:
+        child_kind = tag(part)
+        if (heading or child_kind in inline_tags or (not base and child_kind == "style") or role == "code"
+                or kind in {"p", "v", "td", "th", "text-author"}):
+            for token in inline(part, base, depth + 1, links):
+                if token is None:
+                    flush()
+                else:
+                    chunks.append(token)
+            if heading and child_kind == "p":
+                chunks.append(" ")
+        else:
+            flush()
+            walk(part, base, depth + 1, role)
+        if part.tail:
+            chunks.append(part.tail)
+    flush()
 
 
 def cover(data):
@@ -187,7 +339,9 @@ def fb2(path):
                 except ValueError:
                     pass
                 break
-    if action == "text":
+    if action in {"text", "rich-text"}:
+        if action == "rich-text":
+            art.binaries = {n.get("id"): n.text for n in root if tag(n) == "binary" and n.text}
         for body in root:
             if tag(body) == "body":
                 walk(body, "")
@@ -219,8 +373,9 @@ def epub(path):
                 except (KeyError, ValueError):
                     pass
                 break
-        if action != "text":
+        if action not in {"text", "rich-text"}:
             return
+        art.archive = z
         budget = 64 * MiB
         count = 0
         for n in root.iter():
@@ -365,9 +520,12 @@ def main():
     elif action == "cover":
         if path.stat().st_size <= 12 * MiB:
             cover(path.read_bytes())
-    if action == "text" and not paragraphs:
+    if action in {"text", "rich-text"} and not paragraphs:
         raise ValueError("Не найден текст книги")
-    return {"info": info, "paragraphs": paragraphs, "targets": targets}
+    for image in images:
+        image[0] = min(image[0], len(paragraphs) - 1)
+    return {"info": info, "paragraphs": paragraphs, "targets": targets,
+            "blocks": sorted(blocks.items()), "images": images}
 
 
 try:

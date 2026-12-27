@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{hash_map::DefaultHasher, HashSet};
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -65,6 +65,7 @@ pub struct Book {
     pub profile: Option<Settings>,
     pub seconds: u64,
     pub last: u64,
+    pub added: u64,
     pub source_folder: String,
     pub graphic_page: u32,
     pub graphic_total: u32,
@@ -76,6 +77,10 @@ impl Book {
         let text = matches!(ext(&path).as_str(), "txt" | "md" | "markdown");
         Self {
             path,
+            added: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
             text,
             page: 1,
             ..Default::default()
@@ -270,6 +275,8 @@ type SourceParagraph = (String, bool, Vec<(String, String)>);
 pub struct Data {
     pub info: Info,
     pub paragraphs: Vec<SourceParagraph>,
+    pub blocks: Vec<(usize, String)>,
+    pub images: Vec<(usize, String, String)>,
     pub targets: std::collections::HashMap<String, usize>,
     pub error: String,
     pub members: Vec<String>,
@@ -375,9 +382,36 @@ pub struct Report {
     pub roots: Vec<PathBuf>,
     pub added: usize,
     pub duplicate: usize,
+    pub relinked: Vec<Relink>,
     pub skipped: usize,
     pub error: String,
 }
+// Renames are discovered off the UI thread. Only move a catalog entry if
+// a missing file and one new file in the same folder match unambiguously.
+// Do not replace metadata or notes from a concurrent reading session.
+pub struct Relink {
+    old: PathBuf,
+    new: PathBuf,
+    fingerprint: String,
+}
+
+pub fn merge_import(list: &mut Vec<Book>, added: Vec<Book>, links: &[Relink]) -> usize {
+    let identity = |b: &Book| (b.path.clone(), b.member.clone());
+    let mut known = list.iter().map(identity).collect::<HashSet<_>>();
+    let by_old: HashMap<_, _> = links.iter().map(|l| (&l.old, l)).collect();
+    for b in list.iter_mut().filter(|b| b.member.is_empty()) {
+        if let Some(link) = by_old.get(&b.path) {
+            if link.fingerprint == b.fingerprint && known.insert((link.new.clone(), String::new()))
+            {
+                b.path.clone_from(&link.new);
+            }
+        }
+    }
+    let before = list.len();
+    list.extend(added.into_iter().filter(|b| known.insert(identity(b))));
+    list.len() - before
+}
+
 pub enum Progress {
     Scanning(usize, usize, String),
     Done(Vec<Book>, Report),
@@ -405,7 +439,18 @@ impl Import {
             .filter(|b| !b.fingerprint.is_empty())
             .map(|b| b.fingerprint.clone())
             .collect();
+        let mut originals = HashMap::new();
+        for b in known
+            .iter()
+            .filter(|b| b.member.is_empty() && !b.fingerprint.is_empty())
+        {
+            originals
+                .entry(b.fingerprint.clone())
+                .and_modify(|candidate| *candidate = None)
+                .or_insert_with(|| Some(b.path.clone()));
+        }
         std::thread::spawn(move || {
+            let mut matches: HashMap<String, Option<PathBuf>> = HashMap::new();
             let mut queue = paths
                 .into_iter()
                 .map(|p| (p, PathBuf::new(), 0))
@@ -555,11 +600,39 @@ impl Import {
                             if !b.fingerprint.is_empty()
                                 && !hashes.insert(b.fingerprint.clone()) =>
                         {
+                            if b.member.is_empty() && originals.contains_key(&b.fingerprint) {
+                                matches
+                                    .entry(b.fingerprint)
+                                    .and_modify(|candidate| *candidate = None)
+                                    .or_insert(Some(b.path));
+                            }
                             report.duplicate += 1
                         }
                         Some(b) => books.push(b),
                     }
                 }
+            }
+            for (fingerprint, next) in matches {
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (Some(Some(old)), Some(new)) = (originals.remove(&fingerprint), next) else {
+                    continue;
+                };
+                if old.parent() != new.parent()
+                    || ext(&old) != ext(&new)
+                    || !fs::symlink_metadata(&old)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    || !fs::symlink_metadata(&new).is_ok_and(|m| m.is_file())
+                {
+                    continue;
+                }
+                report.relinked.push(Relink {
+                    old,
+                    new,
+                    fingerprint,
+                });
+                report.duplicate -= 1;
             }
             report.added = books.len();
             let _ = tx.send(Progress::Done(books, report));
@@ -600,6 +673,56 @@ fn prepare(mut b: Book) -> Option<Book> {
 #[cfg(test)]
 mod import_tests {
     use super::*;
+    #[test]
+    fn rename_keeps_position_and_notes_without_merging_copies_or_stale_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("А.txt");
+        let b = dir.path().join("Б.txt");
+        let c = dir.path().join("В.txt");
+        fs::write(&a, "Книга про море").unwrap();
+        let scan = |known: &[Book]| {
+            let job = Import::start(vec![dir.path().to_owned()], known);
+            loop {
+                if let Progress::Done(books, report) = job
+                    .rx
+                    .recv_timeout(std::time::Duration::from_secs(8))
+                    .unwrap()
+                {
+                    return (books, report);
+                }
+            }
+        };
+        // Import normally: on macOS a temporary folder can be reached as
+        // both /var and /private/var, and on Windows the importer normalizes drives.
+        let (mut initial, _) = scan(&[]);
+        assert_eq!(initial.len(), 1);
+        let mut original = initial.pop().unwrap();
+        let initial_path = original.path.clone();
+        original.pos = 7;
+        original.marks.push(Mark {
+            comment: "Море".into(),
+            ..Mark::default()
+        });
+        fs::copy(&a, &b).unwrap();
+        let mut list = vec![original.clone()];
+        assert!(scan(&list).1.relinked.is_empty());
+        fs::rename(&a, &c).unwrap();
+        assert!(scan(&list).1.relinked.is_empty());
+        fs::remove_file(&b).unwrap();
+        let (added, r) = scan(&list);
+        assert!(added.is_empty());
+        assert_eq!((r.relinked.len(), r.duplicate), (1, 0));
+        list[0].pos = 9;
+        merge_import(&mut list, added, &r.relinked);
+        assert_eq!(list[0].pos, 9);
+        assert_eq!(list[0].path, fs::canonicalize(c).unwrap());
+        assert_eq!(list[0].marks[0].comment, "Море");
+        original.fingerprint = "different edition".into();
+        let mut stale = vec![original];
+        merge_import(&mut stale, vec![], &r.relinked);
+        assert_eq!(stale[0].path, initial_path);
+        assert!(scan(&stale).1.relinked.is_empty());
+    }
     #[test]
     fn progress_counts_processed_books_including_duplicates() {
         let root = tempfile::tempdir().unwrap();

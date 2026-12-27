@@ -6,7 +6,7 @@ type Reply = Response<Cow<'static, [u8]>>;
 
 fn resource(kind: &str, bytes: &'static [u8]) -> Reply {
     Response::builder().header("Content-Type",kind)
-        .header("Content-Security-Policy","default-src 'none'; script-src 'self' omni:; style-src 'self' omni: 'unsafe-inline'; img-src 'self' omni:; media-src 'self' omni: blob:; connect-src 'self' omni:; object-src 'none'; base-uri 'none'; form-action 'none'")
+        .header("Content-Security-Policy","default-src 'none'; script-src 'self' omni:; style-src 'self' omni: 'unsafe-inline'; img-src 'self' omni: data:; media-src 'self' omni: blob:; connect-src 'self' omni:; object-src 'none'; base-uri 'none'; form-action 'none'")
         .header("X-Content-Type-Options","nosniff")
         .body(Cow::Borrowed(bytes)).unwrap()
 }

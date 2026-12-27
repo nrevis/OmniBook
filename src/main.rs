@@ -169,6 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let window = window.build(&event_loop)?;
     let media = Media::default();
     let mut shelf = library::Library::new(media.clone())?;
+    let scanning = shelf.scanning.clone();
     let (tx, rx) = mpsc::channel::<Option<(Value, Vec<PathBuf>)>>();
     let worker = event_loop.create_proxy();
     let updates = worker.clone();
@@ -281,6 +282,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             json!({"action":"drop"}),
                             std::mem::take(&mut pending),
                         )));
+                    }
+                    "cancelImport" => {
+                        if let Some(token) = v["token"].as_u64().filter(|t| *t > 0) {
+                            use std::sync::atomic::Ordering;
+                            let _ = scanning.compare_exchange(
+                                token,
+                                0,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            );
+                        }
                     }
                     "cancelDrop" => {
                         dropping = false;

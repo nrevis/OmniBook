@@ -105,3 +105,62 @@ dialog .stack .toolcheck input {
 ::highlight(reader-quote) {
   background-color: color-mix(in srgb, var(--ink) 24%, transparent);
 }
+
+.quote-tint,
+.quote-tint label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.quote-tint { justify-content: space-between; }
+.quote-tint input[type=color] { width: 52px; height: 32px; padding: 2px; }
+.reader .sheet article p[data-role] { text-indent: 0; text-align: left; }
+.reader .sheet article p[data-role=verse] {
+  margin: 0 0 0.16em 5%;
+  font-style: italic;
+}
+.reader .sheet article p[data-role=quote] {
+  border-inline-start: 3px solid var(--ink);
+  padding-inline-start: 0.85em;
+  font-style: italic;
+}
+.reader .sheet article :is([data-role=table],[data-role=table-head],[data-role=code]) {
+  padding: 0.18em 0.48em;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  font-size: 0.9em;
+  margin: 0;
+  white-space: pre-wrap;
+  hyphens: none;
+  border-bottom: 1px solid var(--line);
+}
+.reader .sheet article p[data-role=table-head] { font-weight: 700; }
+.reader .sheet article p[data-role=code] { font-family: var(--mono); tab-size: 4; }
+.reader article .book-pictures {
+  display: flex;
+  margin: 0 0 0.35em;
+  height: var(--picture-height);
+  overflow-x: auto;
+  justify-content: safe center;
+  gap: 6px;
+}
+.reader article .book-pictures button {
+  flex: 1 0 32%;
+  padding: 0;
+  height: 100%;
+  min-width: 0;
+  cursor: zoom-in;
+  background: transparent;
+  border: none;
+}
+.reader article .book-pictures img, dialog .large-picture {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+dialog:has(.large-picture) { width: min(94vw, 1100px); }
+dialog .large-picture { max-height: 72vh; }
+#progress:has(#cancelImport:not([hidden])) { pointer-events: auto; }
+#cancelImport { display: block; margin: 8px 0 0 auto; color: var(--ink); }
+#cancelImport[hidden] { display: none; }

@@ -112,10 +112,14 @@ main.fx:after {
   inset: 0;
   pointer-events: none;
   z-index: 5;
+}
+main.fx.vignette:after {
   box-shadow: inset 0 0 85px #0007;
+}
+main.fx.scanlines:after {
   background: repeating-linear-gradient(0deg, #0002 0 1px, transparent 1px 4px);
 }
-.fx :is(h1, .stat, .cap, nav button) {
+.fx.glow :is(h1, .stat, .cap, nav button) {
   text-shadow: 0 0 11px color-mix(in srgb, var(--ink) 44%, transparent);
 }
 .frame {
@@ -514,6 +518,13 @@ main.c .tabs button.on {
 .deck .row {
   flex-wrap: wrap;
 }
+.deck .bookline,
+.deck .bookline .row {
+  flex-wrap: nowrap;
+}
+.deck .bookline .row:last-child {
+  flex: none;
+}
 .deck .bookline {
   border-bottom: 1px solid var(--line);
   padding-bottom: 18px;
@@ -702,20 +713,6 @@ main.c .tabs button.on {
 }
 
 @media (max-width: 760px) {
-  .listenPane {
-    grid-template-columns: 1fr;
-    gap: 26px;
-  }
-  .listenPane .cover {
-    max-width: 150px;
-    margin: auto;
-  }
-  .listenPane .set {
-    text-align: center;
-  }
-  .listenPane .controls {
-    justify-content: center;
-  }
   .deck .controls .seam {
     display: none;
   }
@@ -746,58 +743,6 @@ main.c .tabs button.on {
   }
   .deck .controls .counter {
     min-width: 80px;
-  }
-}
-@media (max-width: 550px) {
-  .deck .controls .leader {
-    min-width: 94px;
-  }
-  .deck .bookline .row,
-  .reader > .spread > .row {
-    gap: 6px;
-    max-width: 100%;
-    flex-wrap: wrap;
-  }
-  .deck .controls .seam {
-    display: block;
-    width: 100%;
-    height: 0;
-  }
-  .listenPane .cover {
-    max-width: 117px;
-  }
-  .deck .bookline .cap {
-    font-size: 10px;
-  }
-  .deck .bookline button {
-    padding: 6px;
-  }
-  .deck .controls .counter {
-    font-size: 13px;
-  }
-}
-
-#word {
-  gap: 0;
-}
-@media (max-width: 550px) {
-  .deck {
-    padding-bottom: 18px;
-  }
-  .deck .controls {
-    margin-top: 8px;
-  }
-  .deck .controls button {
-    min-height: 36px;
-  }
-  .focusWord {
-    gap: 14px;
-  }
-  .deck .bookline {
-    padding-bottom: 10px;
-  }
-  .deck input[type='range'] {
-    margin-block: 8px;
   }
 }
 body {
@@ -1203,13 +1148,11 @@ aside nav button span {
 }
 @media (max-width: 840px) {
   .deck .bookline {
-    justify-content: center;
-    gap: 3px;
+    gap: 4px;
   }
   .deck .bookline .row,
   .deck .controls {
     gap: 6px;
-    justify-content: center;
   }
   .deck .controls button {
     padding: 9px;
@@ -1254,14 +1197,12 @@ aside nav button span {
     display: none;
   }
   .deck .bookline button {
-    padding-block: 7px;
+    padding: 7px;
   }
-  .deck .bookline {
-    flex-direction: column;
+  .deck .bookline [data-a] span {
+    display: none;
   }
-  .deck .bookline b {
-    max-width: 70vw;
-  }
+
   .listenPane .cover {
     max-width: 100px;
   }
@@ -1346,10 +1287,34 @@ body {
   grid-template-columns: clamp(210px, 17vw, 265px) minmax(0, 1fr);
 }
 .frame.collapsed {
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: 60px minmax(0, 1fr);
 }
 .frame.collapsed aside {
+  padding-inline: 8px;
+}
+.frame.collapsed aside button {
+  justify-content: center;
+  font-size: 16px;
+  padding-inline: 5px;
+}
+.frame.collapsed aside :is(span, small) {
   display: none;
+}
+.frame aside nav:last-child {
+  margin-top: auto;
+  flex: none;
+}
+.frame aside nav:first-child {
+  min-height: 0;
+  overflow: auto;
+  flex: 0 1 auto;
+  scrollbar-width: thin;
+}
+.frame aside button {
+  flex: none;
+}
+.frame aside nav button:focus-visible {
+  outline-offset: -2px;
 }
 aside {
   padding: 23px 14px 18px;
@@ -1367,17 +1332,23 @@ aside nav:last-child {
   padding-top: 14px;
 }
 aside [data-a='audio'] {
-  margin-top: 10px;
+  margin-top: 6px;
+  border-top: 1px solid var(--line);
 }
-aside [data-a='audio']:before {
-  content: '';
-  display: block;
-  position: absolute;
-  width: calc(100% - 28px);
-  height: 1px;
-  margin-top: -58px;
-  background: var(--line);
-  left: 14px;
+@media (max-height: 620px) {
+  .frame aside {
+    padding-block: 12px;
+    gap: 6px;
+  }
+  .frame aside nav {
+    gap: 2px;
+  }
+  .frame aside nav button {
+    padding-block: 8px;
+  }
+  .frame aside nav:last-child {
+    padding-top: 8px;
+  }
 }
 section {
   padding: 24px clamp(20px, 3vw, 54px) 48px;
@@ -1550,7 +1521,7 @@ select:focus-visible {
   height: 34px;
 }
 main .shelf:not(.list) {
-  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--cover-size, 145px)), 1fr));
   justify-content: start;
   gap: 26px clamp(16px, 1.9vw, 34px);
 }
@@ -1661,10 +1632,17 @@ main .shelf.list {
   }
 }
 @media (max-width: 860px) {
-  .frame {
-    display: block;
+  .frame:not(.collapsed) {
+    grid-template-columns: 175px minmax(0, 1fr);
   }
-  .frame aside {
+  .frame:not(.collapsed) aside {
+    padding-inline: 8px;
+  }
+  .frame:not(.collapsed) aside nav button {
+    padding-inline: 8px;
+    gap: 7px;
+  }
+  .frame .top #count {
     display: none;
   }
   .frame .top .row {
@@ -1691,9 +1669,6 @@ main .shelf.list {
   .frame .titlebar input {
     font-size: 14px;
   }
-  .frame .top #count {
-    display: none;
-  }
   .top h1,
   main:is(.w, .c) .top h1 {
     font-size: 18px;
@@ -1703,8 +1678,14 @@ main .shelf.list {
     display: none;
   }
   main .shelf:not(.list) {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 20px 16px;
+  }
+  .frame:not(.collapsed) .titlebar [data-a='add'] span,
+  .frame:not(.collapsed) .picker svg:first-child {
+    display: none;
+  }
+  .frame:not(.collapsed) .picker select {
+    padding-left: 8px;
   }
   .frame .tools {
     margin: 14px 0;
@@ -1980,21 +1961,15 @@ dialog .stack .palettes button {
     padding: 8px 14px;
   }
   .reader .bar {
-    flex-wrap: wrap;
-    gap: 3px;
-    padding-bottom: 4px;
-    justify-content: center;
+    gap: 4px;
+    padding-bottom: 6px;
   }
-  .reader .bar .row {
-    width: 100%;
-  }
-  .reader .bar .truncate {
-    max-width: none;
+  .reader .bar [data-a='speed'] span {
+    display: none;
   }
   .reader .bar .toolbar {
-    gap: 3px;
-    flex-shrink: 1;
-    max-width: 100%;
+    flex-wrap: nowrap;
+    gap: 2px;
   }
   .reader .bottom {
     gap: 9px;
@@ -2147,5 +2122,207 @@ dialog .stack #chooseFont {
   }
   .typography .type-checks {
     padding: 4px 0;
+  }
+}
+
+/* Desktop settings keep a persistent navigation column at the minimum window size. */
+dialog[data-settings][open] {
+  display: grid;
+  width: min(815px, 96vw);
+  height: min(610px, 92vh);
+  max-height: 92vh;
+  grid-template-columns: clamp(148px, 22vw, 198px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  padding: 0;
+  overflow: hidden;
+  --pad: clamp(14px, 2.4vw, 26px);
+}
+dialog[data-settings] > nav {
+  background: var(--rail);
+  border-right: 1px solid var(--line);
+  padding: 0 12px 12px;
+  overflow: auto;
+}
+dialog[data-settings] h2 {
+  margin: 0;
+  font-size: 18px;
+}
+dialog[data-settings] nav h2,
+.setting-page > .spread {
+  height: 66px;
+  flex: none;
+}
+dialog[data-settings] nav h2 {
+  display: flex;
+  align-items: center;
+  padding-inline: 12px;
+}
+dialog[data-settings] nav button[data-a] {
+  gap: 10px;
+  font-family: var(--ui);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.setting-page {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.setting-page > .spread {
+  border-bottom: 1px solid var(--line);
+  padding: 0 14px 0 var(--pad);
+}
+.setting-page [data-a='close'] {
+  padding: 8px 11px;
+  color: var(--muted);
+}
+dialog[data-settings] .setting-page .stack {
+  padding: 14px var(--pad) var(--pad);
+  flex: 1;
+  max-height: none;
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+dialog[data-settings] .stack h3 {
+  color: var(--ink);
+  padding-block: 10px 6px;
+}
+dialog[data-settings] .stack p {
+  padding: 4px 0 10px;
+  font-size: 14px;
+}
+.setting-page .stack > h3:not(:first-child) {
+  margin-top: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.setting-check,
+.setting-choice {
+  display: flex;
+  align-items: center;
+  font-size: 14px;
+  gap: 10px;
+  cursor: pointer;
+  padding-block: 7px;
+}
+.setting-choice {
+  justify-content: space-between;
+}
+.setting-choice select {
+  width: min(50%, 235px);
+  padding: 7px 10px;
+  appearance: menulist;
+  -webkit-appearance: menulist;
+}
+dialog .stack .setting-check input {
+  flex: none;
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+.setting-page .effects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 14px;
+}
+.setting-page .tabs button {
+  text-transform: none;
+  letter-spacing: normal;
+}
+.setting-page .tabs {
+  gap: 6px;
+}
+dialog[data-settings] .stack .tabs button {
+  padding: 9px;
+  justify-content: center;
+}
+.reader.idle-bars :is(.bar, .bottom) {
+  visibility: hidden;
+}
+@media (max-width: 770px) {
+  dialog[data-settings] > nav {
+    padding-inline: 7px;
+  }
+  dialog[data-settings] nav h2 {
+    padding-inline: 8px;
+    font-size: 16px;
+  }
+  dialog[data-settings] nav button[data-a] {
+    padding: 10px 8px;
+    font-size: 13px;
+    gap: 7px;
+  }
+  dialog[data-settings] .stack .tabs button {
+    padding-inline: 6px;
+    font-family: var(--ui);
+    font-size: 13px;
+  }
+  .setting-page .setting-choice,
+  .setting-page .typography {
+    font-size: 13px;
+  }
+}
+@media (max-height: 540px) {
+  dialog[data-settings] nav h2,
+  .setting-page > .spread {
+    height: 50px;
+  }
+}
+.frame .top > .row {
+  flex: none;
+}
+.frame .top .titlebar {
+  flex: 1 1 0;
+}
+.frame .titlebar .search {
+  min-width: 0;
+}
+
+.wpm-control {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto 1fr 102px;
+  gap: 12px;
+  font-size: 14px;
+  min-height: 36px;
+}
+.wpm-control output {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+dialog .stack .wpm-control input {
+  cursor: pointer;
+  border: none;
+}
+dialog[data-settings] .toolfield select {
+  -webkit-appearance: menulist;
+  appearance: menulist;
+}
+dialog[data-settings] .toolcheck {
+  font-size: 14px;
+}
+dialog .stack .toolcheck input {
+  flex: none;
+  margin: 0;
+  cursor: pointer;
+}
+@media (max-width: 740px) {
+  .frame .titlebar .search {
+    padding-inline: 8px;
+    min-width: 0;
+  }
+  .frame:not(.collapsed) .layouts button {
+    padding-inline: 5px;
+  }
+  .frame:not(.collapsed) .picker {
+    font: 13px var(--ui);
+  }
+  .frame:not(.collapsed) .picker select {
+    padding-right: 21px;
+  }
+  .frame:not(.collapsed) .picker svg:last-child {
+    right: 6px;
   }
 }

@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::{hash_map::DefaultHasher, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn identity(b: &Book) -> String {
@@ -85,7 +86,7 @@ impl Cursor {
                 .filter(|m| m.text == (self.graphic == 0))
                 .map(|m| {
                     json!({"at":if m.text{self.unit(m.pos)}else{m.page.saturating_sub(1) as usize},
-                "end":if m.text{self.unit(m.end)}else{0},"range":m.kind=="desktop-quote",
+                "end":if m.text{self.unit(m.end)}else{0},"range":m.kind=="desktop-quote","color":m.color,
                 "title":m.label,"note":m.comment,"excerpt":m.excerpt,"own":m.kind=="desktop"})
                 })
                 .collect(),
@@ -100,6 +101,8 @@ pub struct Library {
     audio: audio_shelf::Shelf,
     loaded: bool,
     pub notify: Box<dyn Fn(Value) + Send>,
+    pub scanning: Arc<AtomicU64>,
+    generation: u64,
 }
 impl Library {
     pub fn new(media: Media) -> io::Result<Self> {
@@ -111,12 +114,14 @@ impl Library {
             audio: Default::default(),
             loaded: false,
             notify: Box::new(|_| {}),
+            scanning: Arc::default(),
+            generation: 0,
         })
     }
     pub fn list(&mut self) -> io::Result<Value> {
         let mut rows = vec![];
         let mut files = std::collections::HashMap::new();
-        for b in library()? {
+        for (i, b) in library()?.into_iter().enumerate() {
             let id = identity(&b);
             let cover = b.cover().filter(|p| p.is_file()).map(|p| {
                 let key = format!("/cover/{id}");
@@ -124,7 +129,7 @@ impl Library {
                 key
             });
             rows.push(json!({"id":id,"title":b.title(),"author":b.info.author,"series":b.info.series,"number":b.info.number,
-                "directory":b.path.parent().map(|p| p.to_string_lossy()),"groups":b.groups,"folders":b.folders,"fmt":b.format(),"pct":b.percent(),"last":b.last,"cover":cover,"marks":b.marks.len(),"time":b.seconds}));
+                "directory":b.path.parent().map(|p| p.to_string_lossy()),"groups":b.groups,"folders":b.folders,"fmt":b.format(),"pct":b.percent(),"last":b.last,"added":b.added,"ordinal":i,"sourceKey":b.fingerprint,"cover":cover,"marks":b.marks.len(),"time":b.seconds}));
         }
         let folders = sources()?.load()?;
         let mut m = self.media.lock().unwrap();
@@ -140,30 +145,46 @@ impl Library {
             .then(|| paths[0].canonicalize().unwrap_or_else(|_| paths[0].clone()));
         let scan = Import::start(paths, &library()?);
         let mut last_update = None;
-        while let Ok(progress) = scan.rx.recv() {
+        // The serialized library worker cannot accept a second command during
+        // a scan. The UI can revoke this token up to the commit boundary.
+        self.generation += 1;
+        let token = self.generation;
+        self.scanning.store(token, Ordering::SeqCst);
+        let cancelled = || io::Error::other("Добавление книг отменено");
+        loop {
+            if self.scanning.load(Ordering::SeqCst) != token {
+                return Err(cancelled());
+            }
+            let progress = match scan.rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(p) => p,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.scanning.store(0, Ordering::SeqCst);
+                    return Err(io::Error::other("Чтение папки прервано"));
+                }
+            };
             if let Progress::Scanning(done, total, ref stage) = progress {
                 let now = std::time::Instant::now();
                 if done == total && total > 0
                     || last_update
                         .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(80))
                 {
-                    (self.notify)(json!({"progress":{"done":done,"total":total,"stage":stage}}));
+                    (self.notify)(
+                        json!({"progress":{"done":done,"total":total,"stage":stage,"token":token}}),
+                    );
                     last_update = Some(now);
                 }
             }
             if let Progress::Done(added, r) = progress {
+                if self.scanning.swap(0, Ordering::SeqCst) != token {
+                    return Err(cancelled());
+                }
                 let mut count = 0;
-                let list = if added.is_empty() {
+                let list = if added.is_empty() && r.relinked.is_empty() {
                     library()?
                 } else {
                     update(|list| {
-                        let mut seen: HashSet<_> = list.iter().map(identity).collect();
-                        for b in added {
-                            if seen.insert(identity(&b)) {
-                                list.push(b);
-                                count += 1
-                            }
-                        }
+                        count = merge_import(list, added, &r.relinked);
                     })?
                 };
                 sources()?.add(r.roots)?;
@@ -178,10 +199,16 @@ impl Library {
                     "Добавлено {count} · совпадений {} · пропущено {}  {}",
                     r.duplicate, r.skipped, r.error
                 ));
+                if !r.relinked.is_empty() {
+                    v["notice"] = json!(format!(
+                        "{} · обновлено путей {}",
+                        v["notice"].as_str().unwrap_or_default(),
+                        r.relinked.len()
+                    ));
+                }
                 return Ok(v);
             }
         }
-        Err(io::Error::other("Чтение папки прервано"))
     }
     fn open(&mut self, id: &str, spread: bool) -> io::Result<Value> {
         let b = select(id)?;
@@ -211,7 +238,8 @@ impl Library {
     fn text(&mut self, id: &str, b: &Book, page: Option<u32>) -> io::Result<Value> {
         let dir = tempfile::tempdir()?;
         let file = resolve(b, dir.path()).map_err(io::Error::other)?;
-        let d = content::read(b, &file, dir.path(), |_| None).map_err(io::Error::other)?;
+        let d = content::read_with_media(b, &file, dir.path(), |_| None, true)
+            .map_err(io::Error::other)?;
         let mut c = Cursor::new(id.to_owned(), d.body);
         let mut pos = c.byte(c.unit(b.pos));
         if !b.context.is_empty() && !c.text[pos..].starts_with(&b.context) {
@@ -245,6 +273,18 @@ impl Library {
             .collect::<Vec<_>>();
         let mut out =
             json!({"id":id,"at":c.unit(pos),"chapters":chapters,"links":links,"marks":c.marks(b)});
+        out["blocks"] = Value::Array(
+            d.blocks
+                .into_iter()
+                .map(|(from, kind)| json!([c.unit(from), kind]))
+                .collect(),
+        );
+        out["images"] = Value::Array(
+            d.images
+                .into_iter()
+                .map(|(from, png, alt)| json!([c.unit(from), png, alt]))
+                .collect(),
+        );
         out["body"] = json!(c.text);
         self.current = Some(c);
         Ok(out)
@@ -483,6 +523,17 @@ impl Library {
             ));
         }
         let excerpt = &c.text[pos..end];
+        let color = match v.get("color") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(value) => Some(Some(
+                value
+                    .as_u64()
+                    .filter(|v| *v <= 0xffffff)
+                    .ok_or_else(|| io::Error::other("Некорректный цвет цитаты"))?
+                    as u32,
+            )),
+        };
         let note = v["note"]
             .as_str()
             .unwrap_or("")
@@ -501,6 +552,8 @@ impl Library {
                 .position(|m| m.kind == "desktop-quote" && m.text && m.pos == pos && m.end == end);
             if let Some(i) = old {
                 if b.marks[i].excerpt != excerpt
+                    || v.get("previousColor")
+                        .is_some_and(|old| *old != json!(b.marks[i].color))
                     || v["previous"].as_str() != Some(&b.marks[i].comment)
                 {
                     return;
@@ -509,6 +562,9 @@ impl Library {
                     b.marks.remove(i);
                 } else {
                     b.marks[i].comment = note;
+                    if let Some(chosen) = color {
+                        b.marks[i].color = chosen;
+                    }
                 }
             } else if v["previous"].is_null() && v["remove"] != true {
                 b.marks.push(Mark {
@@ -516,6 +572,7 @@ impl Library {
                     pos,
                     end,
                     kind: "desktop-quote".into(),
+                    color: color.flatten(),
                     label: excerpt.chars().take(90).collect(),
                     excerpt: excerpt.to_string(),
                     comment: note,
@@ -757,7 +814,22 @@ mod tests {
         let body = "Глава 1\n📖 Рассвет\nГлава 2\nСолнце";
         fs::write(&file, body).unwrap();
         let mut app = Library::new(Media::default()).unwrap();
+        let cancel = app.scanning.clone();
+        app.notify = Box::new(move |v| {
+            let token = v["progress"]["token"].as_u64().unwrap();
+            assert!(token > 0);
+            let _ = cancel.compare_exchange(token, 0, Ordering::SeqCst, Ordering::SeqCst);
+        });
+        assert!(app
+            .import(vec![dir.path().to_owned()])
+            .unwrap_err()
+            .to_string()
+            .contains("отменено"));
+        assert!(library().unwrap().is_empty());
+        assert!(sources().unwrap().load().unwrap().is_empty());
+        app.notify = Box::new(|_| {});
         let data = app.import(vec![dir.path().to_owned()]).unwrap();
+        assert!(data["books"][0]["added"].as_u64().unwrap() > 0);
         let id = data["books"][0]["id"].as_str().unwrap();
         let view = app.open(id, false).unwrap();
         assert_eq!(view["body"], body);
@@ -796,13 +868,23 @@ mod tests {
         assert_eq!(unmark["marks"].as_array().unwrap().len(), 1);
         assert_eq!(unmark["marks"][0]["title"], "TUI");
         let mut quote = json!({"id":id,"at":pos-3,"end":pos+7,"note":"Цитата"});
+        quote["color"] = json!(0x123456);
         let marks = app.annotation(&quote).unwrap();
+        assert_eq!(marks[1]["color"], 0x123456);
         assert_eq!(marks[1]["excerpt"], "📖 Рассвет");
         assert_eq!(select(id).unwrap().pos, "Глава 1\n📖 ".len());
         assert!(app.annotation(&quote).is_err());
         quote["previous"] = json!("Цитата");
         quote["note"] = json!("Правка");
+        quote["previousColor"] = json!(0);
+        assert!(app.annotation(&quote).is_err());
+        quote["previousColor"] = json!(0x123456);
+        quote["color"] = json!(0x1000000);
+        assert!(app.annotation(&quote).is_err());
+        quote["color"] = Value::Null;
         assert_eq!(app.annotation(&quote).unwrap()[1]["note"], "Правка");
+        assert_eq!(select(id).unwrap().marks[1].color, None);
+        quote["previousColor"] = Value::Null;
         quote["remove"] = json!(true);
         assert!(app.annotation(&quote).is_err());
         quote["previous"] = json!("Правка");

@@ -58,6 +58,9 @@ pub struct ContentText {
     pub body: String,
     pub chapters: Vec<(String, usize)>,
     pub links: Vec<(usize, String, usize)>,
+    // Source paragraph indices become UTF-8 byte offsets, just like chapters.
+    pub blocks: Vec<(usize, String)>,
+    pub images: Vec<(usize, String, String)>,
     pub info: Info,
 }
 pub fn read(
@@ -65,6 +68,16 @@ pub fn read(
     file: &Path,
     dir: &Path,
     cached_pdf: impl FnOnce(&Path) -> Option<Data>,
+) -> Result<ContentText, String> {
+    read_with_media(b, file, dir, cached_pdf, false)
+}
+
+pub fn read_with_media(
+    b: &Book,
+    file: &Path,
+    dir: &Path,
+    cached_pdf: impl FnOnce(&Path) -> Option<Data>,
+    illustrations: bool,
 ) -> Result<ContentText, String> {
     let mut d = ContentText::default();
     if b.only_text() {
@@ -110,6 +123,7 @@ pub fn read(
                 Some(index) => index,
                 None => helper(b, "text", dir)?,
             },
+            "epub" | "fb2" if illustrations => helper(b, "rich-text", dir)?,
             _ => helper(b, "text", dir)?,
         };
         d.info = data.info;
@@ -128,6 +142,19 @@ pub fn read(
             }
             d.body.push_str(&p);
             d.body.push('\n');
+        }
+        for (index, kind) in data.blocks {
+            if let Some(&offset) = positions.get(index) {
+                d.blocks.push((offset, kind));
+            }
+        }
+        d.blocks.sort_by_key(|(offset, _)| *offset);
+        for (index, url, alt) in data.images {
+            if let Some(&offset) = positions.get(index) {
+                if url.starts_with("data:image/png;base64,") {
+                    d.images.push((offset, url, alt));
+                }
+            }
         }
         for (from, title, target) in links {
             if let Some(&to) = positions.get(target) {

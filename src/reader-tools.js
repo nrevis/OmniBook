@@ -4,6 +4,9 @@
   const options = {
     words: 1,
     pauses: true,
+    difficult: false,
+    warmup: false,
+    rewind: false,
     context: true,
     guide: 'ticks',
     rate: 1,
@@ -16,7 +19,7 @@
     if (['ticks', 'line', 'brackets', 'off'].includes(saved.guide)) options.guide = saved.guide
     if (typeof saved.voice === 'string') options.voice = saved.voice
     if (Number.isFinite(saved.rate) && saved.rate >= 0.5 && saved.rate <= 2) options.rate = saved.rate
-    for (const key of ['pauses', 'context', 'chapterStop'])
+    for (const key of ['pauses', 'context', 'chapterStop', 'difficult', 'warmup', 'rewind'])
       if (typeof saved[key] === 'boolean') options[key] = saved[key]
   } catch {}
   function storeOptions() {
@@ -84,17 +87,34 @@
     }
     return i
   }
+  // Rewind only on resuming the very same phrase, never after seeking.
+  let pausedAt, startedAt
+  function pauseReading() {
+    pausedAt = { at, doc, time: performance.now() }
+  }
+  function resumeReading() {
+    startedAt = performance.now()
+    if (options.rewind && pausedAt?.doc === doc && pausedAt.at === at && startedAt - pausedAt.time >= 10000) {
+      movePosition(previousWord(doc.body, at))
+      showWord()
+    }
+    pausedAt = null
+  }
   function wordDelay(text, start, end, wpm) {
     const phrase = text.slice(start, end)
     const n = Math.max(1, phrase.split(/\s+/u).length)
     const pause = !options.pauses ? 0 : isEnd(phrase) ? 0.7 : /[,:;—]$/u.test(phrase) ? 0.3 : 0
-    return (60000 * (n + pause)) / wpm
+    const difficult = options.difficult && /(?:\p{L}{10,}|\d{4,})/u.test(phrase) ? 0.6 : 0
+    const ramp = options.warmup && startedAt != null
+      ? 0.6 + 0.4 * Math.min(1, (performance.now() - startedAt) / 10000)
+      : 1
+    return (60000 * (n + pause + difficult)) / (wpm * ramp)
   }
   function guide() {
     root.dataset.guide = options.guide
     root.classList.toggle('speed-clean', !options.context)
   }
-  function speedSettings() {
+  function speedSettings(tab = false) {
     const words = [
       [1, 'По одному слову'],
       [2, 'По два слова'],
@@ -102,10 +122,15 @@
       [4, 'По четыре слова'],
       [5, 'По пять слов'],
     ]
-    dialog(
+    const show = tab ? (heading, html) => settingsWindow('speed', heading, html) : dialog
+    show(
       'Скорочтение',
       panels(
-        selectTool('words', 'Размер фразы', words, options.words) +
+        (tab
+          ? '<label class="wpm-control">Темп<input id="wpmControl" type="range" min="60" max="1200" step="10" value="' +
+            pref.wpm + '"><output></output></label>'
+          : '') +
+          selectTool('words', 'Размер фразы', words, options.words) +
           selectTool(
             'guide',
             'Направляющая',
@@ -119,9 +144,33 @@
           ) +
           check('context', 'Текст до и после фразы', options.context) +
           check('pauses', 'Паузы на знаках препинания', options.pauses) +
-          cmd('speed-save', 'Применить', '', true),
+          check('difficult', 'Замедляться на длинных словах и числах', options.difficult) +
+          check('warmup', 'Плавный разгон в течение 10 секунд', options.warmup) +
+          check('rewind', 'Повторять предыдущую фразу после паузы от 10 секунд', options.rewind) +
+          (tab ? '' : cmd('speed-save', 'Применить', '', true)),
       ),
     )
+    if (tab) {
+      const rate = el('#wpmControl')
+      rate.oninput = () => {
+        rate.nextElementSibling.value = rate.value + ' сл/мин'
+      }
+      rate.oninput()
+      el('dialog .toolset').onchange = () => {
+        pref.wpm = Number(rate.value)
+        theme()
+        saveSpeed()
+      }
+    }
+  }
+  function saveSpeed() {
+    for (const key of ['difficult', 'warmup', 'rewind', 'context', 'pauses'])
+      options[key] = get(key).checked
+    options.words = Number(get('words').value)
+    options.guide = get('guide').value
+    storeOptions()
+    guide()
+    if (mode === 'speed') showWord()
   }
   function adjacent(direction) {
     const { index, tracks, order, allTracks } = sound
@@ -258,6 +307,8 @@
     hideBubble()
     const old = doc.marks.find((m) => m.range && m.at === quote.at && m.end === quote.end)
     quote.previous = old?.note
+    quote.previousColor = old?.color ?? null
+    const tint = '#' + (old?.color ?? 0xffd77d).toString(16).padStart(6, '0')
     const excerpt = doc.body.slice(quote.at, quote.end)
     dialog(
       'Цитата',
@@ -268,17 +319,22 @@
           '<label class="toolfield">Заметка<textarea id="quoteText" maxlength="4000" rows="3">' +
           esc(old?.note || '') +
           '</textarea></label>' +
+          '<div class="quote-tint">' +
+          check('autoTint', 'Цвет темы', old?.color == null) +
+          '<label>Свой цвет <input id="quoteTint" type="color" value="' + tint + '"></label></div>' +
           cmd('quote-save', 'Сохранить', '', true) +
           (old ? cmd('quote-remove', 'Удалить цитату…') : ''),
       ),
     )
+    el('#quoteTint').oninput = () => { get('autoTint').checked = false }
     el('#quoteText').focus()
   }
   async function saveQuote(remove) {
     if (!quote || quote.id !== book.id) return
     const target = doc,
       b = book
-    const marks = await call('annotation', { ...quote, remove, note: remove ? '' : el('#quoteText').value })
+    const color = remove || get('autoTint').checked ? null : parseInt(el('#quoteTint').value.slice(1), 16)
+    const marks = await call('annotation', { ...quote, color, remove, note: remove ? '' : el('#quoteText').value })
     target.marks = marks
     b.marks = marks.length
     quote = null
@@ -290,10 +346,15 @@
   }
   // Highlights use DOM ranges, leaving the measured text and page breaks intact.
   let observer = null
+  const quoteOverlays = new Set()
+  let quoteStyle
   function paintQuotes() {
     if (!window.CSS?.highlights || !window.Highlight) return
     const list = (doc?.marks || []).filter((m) => m.range).sort((a, b) => a.at - b.at)
-    const overlay = new Highlight()
+    for (const key of quoteOverlays) CSS.highlights.delete(key)
+    quoteOverlays.clear()
+    const colors = new Map()
+    const rules = []
     for (const block of document.querySelectorAll('.sheet [data-at]')) {
       const src = block.source,
         node = block.firstChild
@@ -309,10 +370,23 @@
         const range = document.createRange()
         range.setStart(node, offset(m.at))
         range.setEnd(node, offset(m.end))
-        overlay.add(range)
+        const rgb = Number.isInteger(m.color) ? m.color & 0xffffff : null
+        if (!colors.has(rgb)) {
+          const key = rgb == null ? 'reader-quote' : 'reader-quote-' + rgb
+          const overlay = new Highlight()
+          colors.set(rgb, overlay)
+          quoteOverlays.add(key)
+          CSS.highlights.set(key, overlay)
+          if (rgb != null) {
+            const hex = '#' + rgb.toString(16).padStart(6, '0')
+            rules.push('::highlight(' + key + '){background-color:color-mix(in srgb,' + hex + ' 42%,transparent)}')
+          }
+        }
+        colors.get(rgb).add(range)
       }
     }
-    CSS.highlights.set('reader-quote', overlay)
+    if (!quoteStyle) quoteStyle = document.head.appendChild(document.createElement('style'))
+    quoteStyle.textContent = rules.join('\n')
   }
   function ready() {
     observer?.disconnect()
@@ -515,6 +589,15 @@
     })
   }
   async function act(key) {
+    if (/^image-\d+$/.test(key)) {
+      const row = doc?.images?.[Number(key.slice(6))]
+      if (!row?.[1].startsWith('data:image/png;base64,')) return
+      dialog('Иллюстрация', '<img class="large-picture" alt="">')
+      const img = el('dialog .large-picture')
+      img.src = row[1]
+      img.alt = row[2] || 'Иллюстрация'
+      return
+    }
     if (/^forget-\d+$/.test(key)) {
       const index = Number(key.slice(7))
       const packet = await call('forgetAudio', { index, folder: sound.folders[index] })
@@ -560,13 +643,7 @@
         return notice(allTracks ? 'Вся очередь' : 'Только текущая папка')
       }
       case 'speed-save':
-        options.words = Number(get('words').value)
-        options.context = get('context').checked
-        options.guide = get('guide').value
-        options.pauses = get('pauses').checked
-        storeOptions()
-        guide()
-        return showWord()
+        return saveSpeed()
       case 'pdf': {
         if (book.fmt !== 'pdf') return
         stopVoice()
@@ -603,12 +680,18 @@
     buttons,
     act,
     queue,
+    speedSettings,
     wordEnd,
     previousWord,
     wordDelay,
+    pauseReading,
+    resumeReading,
     adjacent,
     leaving() {
+      pausedAt = startedAt = null
       observer?.disconnect()
+      for (const key of quoteOverlays) CSS.highlights.delete(key)
+      quoteOverlays.clear()
       hideBubble()
       quote = null
       clearSleep()

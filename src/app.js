@@ -10,6 +10,7 @@ const icons = {
   magnify: 'M15 15l6 6M10 18a8 8 0 1 1 0-16 8 8 0 1 1 0 16M6 10h8m-4-4v8',
   refresh: 'M20 5v5h-5M4 19v-5h5m11-4a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2',
   help: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M9 9a3 3 0 1 1 5 2l-2 2v1m0 3v.2',
+  settings: 'M10 2h4l.5 2.4 2 .9 2.1-1.2 2.8 3-1.3 2 .7 1.8L23 11v3l-2.5.6-.8 1.8 1.1 2-2.7 2.6-2.1-1.3-2 .8-.4 2H10l-.6-2.3-1.9-.8-2 1.1L3 18l1.2-2.2-.8-1.9L1 13.5v-3L3.5 10l.9-2-1.3-2 2.7-2.6 2 1.3 1.7-.6ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',
   palette: 'M12 3a9 9 0 1 0 0 18c5 0 0-5 4-5h2c6 0 4-13-6-13M7 12v.3m3-5v.3m5 .4v.3m2 3v.3',
   box: 'M4 20V4m5 0v16m4-16v16m3-15 5 14',
   plus: 'M12 4v16M4 12h16',
@@ -153,7 +154,8 @@ const typeFields = [
 // Only the font explicitly chosen in Aa is retained. A WebView without
 // persistent storage can still load its bytes for the current session.
 let localFace = null,
-  localName = ''
+  localName = '',
+  fontReady = false
 async function fontData(update) {
   const db = await new Promise((resolve, reject) => {
     const request = indexedDB.open('omni-book-font', 1)
@@ -261,11 +263,16 @@ function typography() {
     '>' +
     name +
     '</label>'
-  dialog(
-    'Текст и чтение',
-    '<div class="reading-modes tabs">' +
-      tabs('reading', layouts, active) +
-      '</div>' +
+  const inBook = ['reader', 'speed'].includes(mode) && doc.body
+  const attached = ['reader', 'speed'].includes(mode) && doc.graphic
+  settingsWindow(
+    'reading', 'Текст и чтение',
+    (inBook
+      ? '<label class="setting-check"><input id="bookProfile" type="checkbox"' +
+        (profile ? ' checked' : '') + '>Свои параметры для этой книги</label>'
+      : '') +
+      (attached ? '<p>Параметры текста применяются при чтении текстовых книг.</p>' :
+        '<div class="reading-modes tabs">' + tabs('reading', layouts, active) + '</div>') +
       '<div class="typography"><div class="typeface"><label for="fontFamily">Шрифт</label><select id="fontFamily" data-field="family">' +
       options +
       '</select>' +
@@ -287,6 +294,7 @@ function typography() {
       '</div>' +
       button('resetType', 'Вернуть стандартное оформление', '', 'outline'),
   )
+  if (inBook) el('#bookProfile').onchange = (e) => setProfile(e.target.checked)
   const panel = el('.typography')
   const file = el('#fontFile')
   el('#chooseFont').onclick = () => file.click()
@@ -319,6 +327,7 @@ function typography() {
       localFace = null
       localName = ''
       if (pref.family === 5) pref.family = 0
+      if (profile?.defaults.family === 5) profile.defaults.family = 0
       historyPages = []
       theme()
       scheduleFit()
@@ -340,6 +349,15 @@ const storage = {
   skin: 0,
   appearance: 0,
   fx: false,
+  glow: true,
+  scanlines: true,
+  vignette: true,
+  start: 0,
+  covers: 1,
+  resume: true,
+  swipe: true,
+  pinch: true,
+  hideBars: 0,
   layout: 0,
   rail: true,
   spread: false,
@@ -355,8 +373,11 @@ try {
   if (saved.appearance == null && saved.dim != null) saved.appearance = saved.dim ? 2 : 1
   for (const [field, max] of Object.entries({
     skin: 2,
+    start: 3,
+    covers: 2,
+    hideBars: 3,
     layout: 2,
-    sort: 4,
+    sort: 5,
     appearance: 2,
     palette: palettes.length,
     family: 5,
@@ -366,7 +387,7 @@ try {
   }
   // Existing one-page and two-page profiles keep their layout after updating.
   if (typeof saved.spread === 'boolean') storage.flow = false
-  for (const field of ['fx', 'rail', 'spread', 'flow', 'justify', 'hyphens', 'center']) {
+  for (const field of ['fx', 'glow', 'scanlines', 'vignette', 'resume', 'swipe', 'pinch', 'rail', 'spread', 'flow', 'justify', 'hyphens', 'center']) {
     if (typeof saved[field] === 'boolean') storage[field] = saved[field]
   }
   for (const [key, , min, max] of typeFields) {
@@ -381,12 +402,153 @@ try {
     storage.custom = saved.custom
 } catch {}
 const pref = storage
+// An active book can override the reading controls without changing the defaults
+// used in the library. Keep disabled profiles so switching scope is reversible.
+let profile = null, storageUnavailable = false
+const readingKeys = [...Object.keys(typeDefaults), 'flow', 'spread', 'wpm']
+const readingValues = (source) =>
+  Object.fromEntries(readingKeys.map((key) => [key, source[key]]))
+const profileKey = (id) => 'omni-book-reading:' + (books.find((b) => b.id === id)?.sourceKey || id)
+function loadProfile(id) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(profileKey(id)))
+    if (!saved) return null
+    const values = readingValues(saved)
+    for (const [k, , min, max] of [...typeFields, ['family', '', 0, 5], ['wpm', '', 60, 1200]]) {
+      if (!Number.isInteger(values[k]) || values[k] < min || values[k] > max) return null
+    }
+    for (const key of ['flow', 'spread', 'justify', 'hyphens', 'center'])
+      if (typeof values[key] !== 'boolean') return null
+    return { enabled: saved.enabled === true, values }
+  } catch {
+    return null
+  }
+}
+function useProfile(id, saved) {
+  if (profile) Object.assign(pref, profile.defaults)
+  profile = null
+  if (!saved) return
+  profile = { id, defaults: readingValues(pref) }
+  Object.assign(pref, saved.values)
+  if (fontReady && pref.family === 5 && !localFace) pref.family = 0
+}
+function setProfile(enable) {
+  if (enable) {
+    useProfile(book.id, loadProfile(book.id) || { values: readingValues(pref) })
+  } else {
+    try {
+      localStorage.setItem(profileKey(book.id), JSON.stringify({ ...readingValues(pref), enabled: false }))
+    } catch {
+      storageUnavailable = true
+    }
+    useProfile(null, null)
+  }
+  historyPages = []
+  render()
+  typography()
+  el('#bookProfile')?.focus()
+}
+
+const settingsPages = {
+  general: ['Общие', 'filter'],
+  appearance: ['Оформление', 'palette'],
+  reading: ['Чтение', 'book'],
+  speed: ['Скорочтение', 'tempo'],
+  controls: ['Управление', 'layers'],
+  help: ['Справка', 'help'],
+}
+const settingsButton = (text = '') =>
+  button('prefs', text, 'settings', '', 'Настройки · ' + (mac ? '⌘,' : 'Ctrl+,'))
+const optionCheck = (key, label) =>
+  '<label class="setting-check"><input type="checkbox" data-option="' + key + '"' +
+  (pref[key] ? ' checked' : '') + '>' + label + '</label>'
+const optionChoice = (key, label, labels) =>
+  '<label class="setting-choice">' + label + '<select data-option="' + key + '">' +
+  labels.map((text, i) => '<option value="' + i + '"' +
+    (pref[key] === i ? ' selected' : '') + '>' + text + '</option>').join('') + '</select></label>'
+function showStorageWarning() {
+  const page = el('dialog .setting-page')
+  if (!page || page.querySelector('[role="alert"]')) return
+  const warning = document.createElement('p')
+  warning.setAttribute('role', 'alert')
+  warning.textContent = 'Хранилище недоступно. Изменения действуют до выхода.'
+  page.querySelector('.stack').prepend(warning)
+}
+function settingsWindow(page, heading, content) {
+  stop()
+  const nav = Object.entries(settingsPages).map(([id, [label, glyph]]) =>
+    button('settings:' + id, label, glyph, id === page ? 'on' : ''),
+  ).join('')
+  modal.dataset.settings = page
+  modal.innerHTML =
+    '<nav aria-label="Разделы настроек"><h2>Настройки</h2>' + nav + '</nav>' +
+    '<div class="setting-page"><div class="spread"><h2>' + heading + '</h2>' +
+    button('close', '✕', '', '', 'Закрыть · Esc') + '</div>' +
+    '<div class="stack">' + content + '</div></div>'
+  if (storageUnavailable) showStorageWarning()
+  modal.setAttribute('aria-label', 'Настройки · ' + heading)
+  const active = el('dialog nav .on')
+  active.setAttribute('aria-current', 'page')
+  if (!modal.open) modal.showModal()
+  active.focus({ preventScroll: true })
+  el('dialog nav').onkeydown = (e) => {
+    const items = [...e.currentTarget.querySelectorAll('button')]
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault()
+      const delta = e.key === 'ArrowDown' ? 1 : -1
+      items[(items.indexOf(e.target) + delta + items.length) % items.length].click()
+    }
+  }
+  el('dialog .stack').onchange = (e) => {
+    const key = e.target.dataset.option
+    if (!key) return
+    pref[key] = e.target.type === 'checkbox' ? e.target.checked : Number(e.target.value)
+    theme()
+    if (mode === 'library' && key === 'resume') tiles()
+  }
+}
+function settings(page = 'general') {
+  if (page === 'speed') return window.readerTools.speedSettings(true)
+  if (page === 'appearance') return preferences()
+  if (page === 'reading') return typography()
+  if (page === 'help') return settingsWindow(
+    page, 'Справка',
+    '<h3>Программа</h3>' +
+      '<p>⌘ / Ctrl + , · настройки<br>⌘ / Ctrl + O · открыть книги<br>F5 · обновить папки<br>W · вид библиотеки<br>F11 · на весь экран<br>Esc · вернуться</p>' +
+      '<h3>Чтение</h3>' +
+      '<p>A · текст и чтение<br>V · прокрутка<br>D · разворот<br>H · скрыть или вернуть панели<br>B · закладка<br>⌘ / Ctrl + F · поиск<br>R · скорочтение</p>' +
+      '<h3>Скорочтение и аудио</h3><p>Пробел · пуск и пауза<br>− / + · темп</p>' +
+      button('releases', 'Обновления на GitHub', 'recent', 'outline'),
+  )
+  if (page === 'controls') return settingsWindow(
+    page, 'Управление',
+    '<h3>Мышь и трекпад</h3>' +
+      optionCheck('swipe', 'Листать горизонтальным жестом') +
+      optionCheck('pinch', 'Менять масштаб двумя пальцами') +
+      '<p>Ширину зон листания по краям страницы можно изменить в разделе «Чтение».</p>' +
+      '<h3>Панели читалки</h3>' +
+      optionChoice('hideBars', 'Скрывать при чтении', ['Никогда', 'Через 3 с', 'Через 10 с', 'Через 30 с']) +
+      '<p>Движение мыши возвращает панели. Клавиша H скрывает их до следующего нажатия.</p>',
+  )
+  return settingsWindow(
+    'general', 'Общие',
+    '<h3>Библиотека</h3>' +
+      optionChoice('start', 'При запуске', ['Все книги', 'Продолжаю', 'Папки', 'Последняя книга']) +
+      optionChoice('covers', 'Размер обложек', ['Маленькие', 'Средние', 'Крупные']) +
+      optionCheck('resume', 'Показывать блок «Продолжить» над обложками') +
+      '<h3>Файлы</h3><p>Книги остаются в исходных папках. Чтобы найти новые книги, нажмите F5 в библиотеке.</p>' +
+      (mode === 'library' ? button('sources', 'Подключённые папки · ' + folders.length, 'folder', 'outline') : ''),
+  )
+}
+
 if (!Number.isInteger(pref.palette)) pref.palette = [0, 14, 15][pref.skin] ?? 0
 fontData()
   .then(setLocalFace)
   .catch(() => {})
   .then(() => {
+    fontReady = true
     if (pref.family === 5 && !localFace) pref.family = 0
+    if (profile?.defaults.family === 5 && !localFace) profile.defaults.family = 0
     if (mode === 'reader' && pref.family === 5) scheduleFit()
   })
 const last = () => books.reduce((best, b) => (b.last > (best?.last || 0) && b.pct < 100 ? b : best), null)
@@ -415,11 +577,19 @@ function theme() {
   const main = el('main')
   const [paper, panel, text, ink] = colors(pref.palette)
   main.className = [['', 'w', 'c'][pref.skin], pref.skin && pref.fx ? 'fx' : '', slim ? 'slim' : ''].join(' ')
+  for (const effect of ['glow', 'scanlines', 'vignette'])
+    main.classList.toggle(effect, !!pref.skin && pref.fx && pref[effect])
+  main.style.setProperty('--cover-size', [110, 145, 195][pref.covers] + 'px')
   main.style.colorScheme = luminance(paper) < 0.3 ? 'dark' : 'light'
   for (const [k, v] of Object.entries({ paper, panel, text, ink })) main.style.setProperty('--' + k, v)
   try {
-    localStorage.setItem('omni-book-ui', JSON.stringify(pref))
-  } catch {}
+    localStorage.setItem('omni-book-ui', JSON.stringify(profile ? { ...pref, ...profile.defaults } : pref))
+    if (profile)
+      localStorage.setItem(profileKey(profile.id), JSON.stringify({ ...readingValues(pref), enabled: true }))
+  } catch {
+    storageUnavailable = true
+    if (modal.open && modal.dataset.settings) showStorageWarning()
+  }
 }
 systemTheme.addEventListener('change', theme)
 function preferences() {
@@ -435,12 +605,15 @@ function preferences() {
       )
     })
     .join('')
-  dialog(
-    'Оформление',
+  settingsWindow(
+    'appearance', 'Оформление',
     '<h3>Стиль интерфейса</h3><div class="row tabs">' +
       tabs('skin', names, pref.skin) +
       '</div>' +
       (pref.skin ? button('fx', 'Эффект экрана · ' + (pref.fx ? 'вкл' : 'выкл'), 'layers', 'outline') : '') +
+      (pref.skin && pref.fx ? '<div class="effects">' +
+        optionCheck('scanlines', 'Развёртка') + optionCheck('vignette', 'Затемнение краёв') +
+        optionCheck('glow', 'Свечение') + '</div>' : '') +
       '<h3>Палитра</h3><div class="row tabs">' +
       tabs('appearance', ['Системная', 'Светлая', 'Тёмная'], pref.appearance) +
       '</div>' +
@@ -472,6 +645,7 @@ function setColors() {
 
 function dialog(title, content) {
   stop()
+  delete modal.dataset.settings
   modal.innerHTML = `<div class="spread"><h2>${esc(title)}</h2>${button('close', '✕', '', '', 'Закрыть')}</div><div class="stack">${content}</div>`
   if (!modal.open) modal.showModal()
   modal.setAttribute('aria-label', title)
@@ -481,7 +655,7 @@ function cover(b) {
   return `<span class="cover">${b.cover ? `<img loading="lazy" src="${esc(b.cover)}" alt="">` : `<span class="fallback" style="--h:${color}"><strong>${esc(b.title)}</strong><em>${esc(b.fmt.toUpperCase())}</em></span>`}</span>`
 }
 const filters = ['Все форматы', 'FB2 и EPUB', 'PDF', 'Текст', 'Комиксы']
-const orders = ['Недавние', 'Название', 'Автор', 'Прогресс', 'Серия и номер']
+const orders = ['Недавние', 'Название', 'Автор', 'Прогресс', 'Серия и номер', 'Дата добавления']
 const groups = ['Все книги', 'Продолжаю', 'Закладки', 'Авторы', 'Коллекции', 'Папки', 'Серии']
 const names = ['Обычный', 'Wasteland', 'Cyberpunk']
 const collation = new Intl.Collator('ru', { numeric: true, sensitivity: 'base' })
@@ -502,6 +676,7 @@ function visible() {
       collation.compare(a.series || '', b.series || '') ||
       collation.compare(a.number || '', b.number || '') ||
       collation.compare(a.title, b.title),
+    (a, b) => (b.added || 0) - (a.added || 0) || (a.ordinal || 0) - (b.ordinal || 0),
   ][pref.sort]
   return books
     .filter((b) => {
@@ -579,29 +754,41 @@ function sidebar() {
       .map((g, i) =>
         button(
           'group:' + i,
-          g + '<small>' + counts[i] + '</small>',
+          '<span>' + g + '</span><small>' + counts[i] + '</small>',
           ['box', 'recent', 'badge', 'people', 'layers', 'folder', 'book'][i],
           group === i ? 'chosen' : '',
+          g,
         ),
       )
-      .join('') + button('audio', 'Аудиокниги', 'phones')
+      .join('') + button('audio', '<span>Аудиокниги</span>', 'phones', '', 'Аудиокниги')
   )
 }
 const select = (id, label, options, selected, k) =>
   `<label class="picker">${icon(k)}<select id="${id}" aria-label="${label}" title="${label}">${options.map((t, i) => `<option value="${i}" ${i === selected ? 'selected' : ''}>${t}</option>`).join('')}</select>${icon('down')}</label>`
-const narrow = matchMedia('(max-width: 860px)')
+const compactRail = matchMedia('(max-width: 940px)')
+let expandedSmall = false
+function updateRail() {
+  const full = compactRail.matches ? expandedSmall : pref.rail
+  el('#desk').classList.toggle('collapsed', !full)
+  const toggle = el('[data-a="rail"]')
+  toggle.title = full ? 'Свернуть панель' : 'Развернуть панель'
+  el('#query').placeholder = compactRail.matches ? 'Поиск' : 'Книга или автор'
+  toggle.setAttribute('aria-label', toggle.title)
+  toggle.setAttribute('aria-expanded', String(full))
+}
 function library() {
+  useProfile(null, null)
   mode = 'library'
   slim = false
   theme()
   title('Библиотека')
   const heading = group === 0 ? 'Библиотека' : groups[group]
   const layouts = ['Обложки', 'Карточки', 'Список без обложек']
-  root.innerHTML = `<div class="frame ${pref.rail ? '' : 'collapsed'}" id="desk"><aside>
-    <nav aria-label="Разделы">${sidebar()}</nav><div class="fill"></div><nav>${button('prefs', 'Оформление', 'palette') + button('help', 'Справка', 'help')}</nav></aside>
-    <section><div class="spread top"><div class="row">${button('rail', '', 'rail', '', narrow.matches ? 'Разделы' : pref.rail ? 'Свернуть панель' : 'Показать панель')}<h1>${heading}</h1><small id="count"></small></div>
+  root.innerHTML = `<div class="frame" id="desk"><aside>
+    <nav aria-label="Разделы">${sidebar()}</nav><div class="fill"></div><nav>${settingsButton('<span>Настройки</span>')}</nav></aside>
+    <section><div class="spread top"><div class="row">${button('rail', '', 'rail')}<h1>${heading}</h1><small id="count"></small></div>
     <div class="titlebar"><label class="panel search">${icon('search')}<input id="query" type="search" aria-label="Поиск" placeholder="Книга или автор"></label>
-    ${button('refresh', '', 'refresh', 'outline', 'Обновить папки · F5') + button('add', 'Добавить', 'plus', 'primary')}</div></div>
+    ${button('refresh', '', 'refresh', 'outline', 'Обновить папки · F5') + button('add', '<span>Добавить</span>', 'plus', 'primary', 'Добавить')}</div></div>
     <div class="spread tools"><div class="row">${select('filter', 'Формат', filters, fmt, 'filter') + select('sort', 'Сортировка', orders, pref.sort, 'order')}</div>
     <div class="layouts" role="group" aria-label="Вид библиотеки">${layouts.map((label, i) => button('layout:' + i, '', ['grid', 'cards', 'rows'][i], pref.layout === i ? 'on' : '', label)).join('')}</div></div>
     <div id="books"></div></section></div>`
@@ -622,7 +809,7 @@ function library() {
     chosen = 0
     tiles()
   }
-  el('[data-a="rail"]').setAttribute('aria-expanded', String(pref.rail && !narrow.matches))
+  updateRail()
   document
     .querySelectorAll('.layouts button')
     .forEach((item, i) => item.setAttribute('aria-pressed', String(i === pref.layout)))
@@ -666,7 +853,7 @@ function tiles() {
   el('#count').textContent =
     group === 5 ? bookCount(count) : count === books.length ? count : count + ' из ' + books.length
   const resume =
-    b && !fmt && !group && !query && pref.layout === 0
+    pref.resume && b && !fmt && !group && !query && pref.layout === 0
       ? `<button class="panel resume" data-a="open:${b.id}">${cover(b)}<div class="fill"><div class="cap">Продолжить</div><h2>${esc(b.title)}</h2><small>${esc(b.author)}</small></div>
  <div class="meter"><div class="spread"><small>${esc(b.fmt.toUpperCase())}</small><b class="stat">${b.pct}%</b></div><div class="track"><i style="width:${b.pct}%"></i></div></div><span class="play">${icon('next')}</span></button>`
       : ''
@@ -692,7 +879,17 @@ function selectedBook(rapid = false) {
   if (!item) return
   return dispatch(item.dir ? 'dir:' + chosen : (rapid ? 'rapid:' : 'open:') + item.id)
 }
-function showProgress({ done = 0, total = 0, stage = 'Добавляю книги' }) {
+let cancelling = 0
+function showProgress({ done = 0, total = 0, stage = 'Добавляю книги', token = 0 }) {
+  const cancel = el('#cancelImport')
+  cancel.hidden = !token
+  cancel.disabled = cancelling === token
+  cancel.onclick = () => {
+    if (!token || cancelling === token) return
+    cancelling = token
+    cancel.disabled = true
+    post('cancelImport', { token })
+  }
   const status = el('#progress')
   status.hidden = false
   const meter = el('#progress progress')
@@ -774,7 +971,10 @@ async function open(id, speed = false) {
   const b = books.find((x) => x.id === id)
   if (!b) throw Error('Обновите библиотеку')
   notice('Открываю книгу…', 0)
-  const data = await call('open', { id, spread: pref.spread })
+  const saved = loadProfile(id)
+  const config = saved?.enabled ? saved.values : profile?.defaults || pref
+  const data = await call('open', { id, spread: config.spread })
+  useProfile(id, saved?.enabled ? saved : null)
   more?.disconnect()
   title(b.title)
   if (mode === 'library') scroll = scrollY
@@ -823,6 +1023,7 @@ function chapter(position = at) {
   return Math.max(0, lowerBound(doc.chapters.length, (i) => doc.chapters[i][1] > position) - 1)
 }
 const focusButtons = () =>
+  settingsButton() +
   button('slim', '', 'layers', 'outline', 'Скрыть панели · H') +
   (mac ? '' : button('full', '', 'full', 'outline', 'Во весь экран · F11'))
 const recover = () => '<button id="recover" data-a="slim">Панели · H</button>'
@@ -846,6 +1047,27 @@ function spreadHint() {
 function wideEnough() {
   return innerWidth >= Math.max(740, pref.zoom * 29)
 }
+// Keep the sheet geometry fixed so a timeout never changes the reading position.
+let panelTimeout
+function armPanels() {
+  clearTimeout(panelTimeout)
+  const area = el('.reader')
+  if (!area) return
+  area.classList.remove('idle-bars')
+  if (!pref.hideBars || slim || modal.open) return
+  panelTimeout = setTimeout(() => {
+    if (area.isConnected && !modal.open && !slim &&
+        !area.querySelector('.bar :focus-visible, .bottom :focus-visible'))
+      area.classList.add('idle-bars')
+  }, [0, 3000, 10000, 30000][pref.hideBars])
+}
+modal.addEventListener('close', armPanels)
+document.addEventListener('pointermove', () => {
+  if (mode === 'reader' && pref.hideBars) armPanels()
+})
+document.addEventListener('keydown', () => {
+  if (mode === 'reader' && pref.hideBars) armPanels()
+})
 function reader() {
   const g = doc.graphic
   const flow = !g && pref.flow
@@ -856,14 +1078,13 @@ function reader() {
       ? ''
       : button('chapter', '', 'menu', '', 'Оглавление') +
         button('search', '', 'search', '', 'Поиск в книге') +
-        button('speed', 'Скорочтение', 'tempo', '', 'Скорочтение · R')) +
+        button('speed', '<span>Скорочтение</span>', 'tempo', '', 'Скорочтение · R')) +
     button('bookmark', '', 'badge', doc.marks.some((m) => m.at === at) ? 'on' : '', 'Закладка · B') +
     button('marks', '', 'notes', '', 'Закладки и заметки') +
     button('spread', '', 'book', paired ? 'on' : '', (paired ? 'Одна страница' : 'Разворот') + ' · D') +
     (g
       ? button('font', '', 'magnify', '', 'Масштаб страниц')
       : button('font', 'Aa', '', '', 'Текст и чтение · A')) +
-    button('prefs', '', 'palette', '', 'Оформление') +
     (window.readerTools?.buttons?.() || '') +
     focusButtons()
   const page = (url, n) =>
@@ -880,9 +1101,10 @@ function reader() {
     go(+e.target.value).catch(report)
   }
   fit()
+  armPanels()
   window.readerTools?.ready?.()
   el('.sheet').onclick = (e) => {
-    if (!pref.edges || !getSelection().isCollapsed || (g && graphicZoom > 1)) return
+    if (e.target.closest?.('button') || !pref.edges || !getSelection().isCollapsed || (g && graphicZoom > 1)) return
     // Dragging a scrollbar or clicking its track is never a page turn.
     if (e.clientX >= e.currentTarget.getBoundingClientRect().left + e.currentTarget.clientWidth) return
     const x = (e.clientX - e.currentTarget.getBoundingClientRect().left) / e.currentTarget.clientWidth
@@ -905,12 +1127,41 @@ function lowerBound(length, matches) {
   }
   return lo
 }
+// Never turn a pause in dialogue into a bullet. Semantic list items
+// from EPUB have their own role and do not depend on these heuristics.
+const dialoguePause = /^[ \t]*[-*+][ \t]+(?:…|\.[ \t]*\.|[-*+][-*+ \t]*(?:\n|$))/u
+function illustrations(rows) {
+  const box = document.createElement('figure')
+  box.className = 'book-pictures'
+  for (const index of rows) {
+    const [, url, description] = doc.images[index]
+    const b = document.createElement('button')
+    b.dataset.a = 'tool:image-' + index
+    b.title = description || 'Увеличить иллюстрацию'
+    const img = document.createElement('img')
+    img.alt = b.title
+    img.src = url
+    b.append(img)
+    box.append(b)
+  }
+  return box
+}
 function typeset(paper, start, stop) {
   const body = doc.body
   const fragment = document.createDocumentFragment()
   let list = null,
     ch = chapter(start)
-  const lines = /[^\n]+(?:\n[ \t]*(?=[,.;:!?…%)\]»”’])[^\n]+)*/gu
+  const roles = (doc.roleIndex ??= new Map(doc.blocks || []))
+  if (!doc.pictureIndex) {
+    doc.pictureIndex = new Map()
+    for (const [i, [at, src]] of (doc.images || []).entries()) {
+      if (!src.startsWith('data:image/png;base64,')) continue
+      if (!doc.pictureIndex.has(at)) doc.pictureIndex.set(at, [])
+      doc.pictureIndex.get(at).push(i)
+    }
+  }
+  // An ellipsis can open a paragraph or stand alone between scenes.
+  const lines = /[^\n]+(?:\n[ \t]*(?!\.[ \t]*\.)(?=[,.;:!?%)\]»”’])[^\n]+)*/gu
   for (const match of body.slice(start, stop).matchAll(lines)) {
     const line = match[0].trimEnd()
     if (!line) continue
@@ -920,7 +1171,16 @@ function typeset(paper, start, stop) {
     const heading = header[1] === base && line.replace(/^#+\s*/u, '').trim() === header[0]
     const continuation =
       base === start && start > 0 && !/\n[ \t]*$/u.test(body.slice(Math.max(start - 256, 0), start))
-    const item = !continuation && !heading && line.match(listItem)
+    const role = roles.get(base)
+    const pictures = doc.pictureIndex.get(base)
+    let gallery
+    if (pictures) {
+      list = null
+      gallery = illustrations(pictures)
+      fragment.append(gallery)
+    }
+    const allowList = role ? role === 'list' : !dialoguePause.test(body.slice(base, base + 64))
+    const item = !continuation && !heading && allowList && line.match(listItem)
     const raw = item ? item[4] : heading ? header[0] : line
     let element
     if (item) {
@@ -939,9 +1199,11 @@ function typeset(paper, start, stop) {
       if (continuation) element.className = 'continued'
       fragment.append(element)
     }
+    if (gallery) element.gallery = gallery
+    if (role) element.dataset.role = role
     const gaps = []
     const offset = base + line.length - raw.length
-    element.textContent = raw.replace(/[ \t\r\n\u00a0]+(?=[,.;:!?…%)\]»”’])/gu, (space, pos) => {
+    element.textContent = role === 'code' ? raw : raw.replace(/[ \t\r\n\u00a0]+(?!\.[ \t]*\.)(?=[,.;:!?%)\]»”’])/gu, (space, pos) => {
       gaps.push([offset + pos, space.length])
       return ''
     })
@@ -973,6 +1235,8 @@ function applyTypography(sheet) {
   style.setProperty('--heading-size', pref.heading / 100 + 'em')
   style.setProperty('--heading-align', pref.center ? 'center' : 'left')
   style.setProperty('--align', pref.justify ? 'justify' : 'left')
+  const free = sheet.clientHeight - pref.top - pref.bottom
+  style.setProperty('--picture-height', Math.max(24, Math.min(440, free * 0.44, free - pref.zoom * 3)) + 'px')
   style.setProperty('--hyphens', pref.hyphens ? 'auto' : 'manual')
 }
 
@@ -1022,7 +1286,7 @@ function topAtOffset(element, pos) {
   const { offset, gaps } = element.source
   let n = pos - offset
   for (const [gap, length] of gaps) if (gap < pos) n -= length
-  return n <= 0 ? element.getBoundingClientRect().top : glyphRect(element, n).top
+  return n <= 0 ? (element.gallery || element).getBoundingClientRect().top : glyphRect(element, n).top
 }
 
 function continuous(sheet) {
@@ -1316,6 +1580,7 @@ function speedReader() {
 }
 function markerEnd(text, start) {
   if (start && !/\n[ \t]*$/u.test(text.slice(Math.max(start - 80, 0), start))) return start
+  if (dialoguePause.test(text.slice(start, start + 64)) && doc.roleIndex?.get(start) !== 'list') return start
   const marker = text.slice(start, start + 40).match(/^(?:[-*+•‣▪◦]|\d{1,6}[.)]|#{1,6})[ \t]+(?=\S)/u)
   return start + (marker?.[0].length || 0)
 }
@@ -1381,10 +1646,12 @@ function step(n) {
 }
 function run() {
   if (wordTimer) {
+    window.readerTools?.pauseReading?.()
     stop()
     delayedSave()
     return
   }
+  window.readerTools?.resumeReading?.()
   el('#run').innerHTML = icon('pause') + 'Пауза'
   const advance = () => {
     const factor = /[.!?…]$/.test(doc.body[end - 1]) ? 1.7 : /[,:;]$/.test(doc.body[end - 1]) ? 1.3 : 1
@@ -1412,6 +1679,7 @@ function loadAudio(data) {
   leaveMode()
   audio.pause()
   sound = data
+  useProfile(null, null)
   mode = 'audio'
   title('Аудиокниги')
   more?.disconnect()
@@ -1475,7 +1743,7 @@ async function saveTrack(mark = false) {
 function listenPane() {
   const t = current()
   root.innerHTML = `<div class="deck"><div class="spread bookline"><div class="row">${button('back', '', 'back', '', 'К библиотеке')}<b>Аудиокниги</b></div>
- <div class="row">${button('sounds', 'Файлы', 'plus', 'outline') + button('audioFolder', 'Папка', 'folder') + button('scanAudio', '', 'recent', 'outline', 'Обновить папки · F5') + button('queue', 'Дорожки', 'menu') + (window.readerTools?.buttons?.() || '') + focusButtons()}</div></div>
+ <div class="row">${button('sounds', '<span>Файлы</span>', 'plus', 'outline', 'Добавить файлы') + button('audioFolder', '<span>Папка</span>', 'folder', '', 'Добавить папку') + button('scanAudio', '', 'recent', 'outline', 'Обновить папки · F5') + button('queue', '<span>Дорожки</span>', 'menu', '', 'Дорожки') + (window.readerTools?.buttons?.() || '') + focusButtons()}</div></div>
  ${
    t
      ? `<div class="listenPane"><div class="cover"><div class="fallback" style="--h:163">${icon('phones')}<strong>Аудиокнига</strong></div></div>
@@ -1564,7 +1832,7 @@ async function act(action) {
   const [a, arg] = action.split(':'),
     n = Number(arg)
   const paletteScroll = modal.open ? el('dialog .stack').scrollTop : 0
-  if (modal.open && !['skin', 'palette', 'appearance', 'fx', 'applyColors'].includes(a)) modal.close()
+  if (modal.open && !['settings', 'reading', 'resetType', 'skin', 'palette', 'appearance', 'fx', 'applyColors'].includes(a)) modal.close()
   if (a === 'tool') return window.readerTools?.act?.(action.slice(5))
   switch (a) {
     case 'quit':
@@ -1574,29 +1842,16 @@ async function act(action) {
     case 'releases':
       return post('releases')
     case 'rail':
-      if (!narrow.matches) {
-        pref.rail = !pref.rail
-        theme()
-        el('#desk').classList.toggle('collapsed', !pref.rail)
-        const toggle = el('[data-a="rail"]')
-        toggle.title = pref.rail ? 'Свернуть панель' : 'Показать панель'
-        toggle.setAttribute('aria-label', toggle.title)
-        toggle.setAttribute('aria-expanded', String(pref.rail))
-        return
-      }
-      return dialog(
-        'Библиотека',
-        sidebar() + button('prefs', 'Оформление', 'palette') + button('help', 'Справка', 'help'),
-      )
+      if (compactRail.matches) expandedSmall = !expandedSmall
+      else pref.rail = !pref.rail
+      theme()
+      return updateRail()
     case 'help':
-      return dialog(
-        'Клавиши',
-        `<p>F5 · пересканировать папки<br>⌘ / Ctrl + O · открыть книги<br>F11 · на весь экран &nbsp; H · панели<br>W · вид библиотеки &nbsp; Esc · вернуться</p>
-   <p>Книга · ← →, колесо или смахивание двумя пальцами для листания. A · текст и чтение, V · прокрутка, D · разворот, B · закладка, ⌘ / Ctrl + F · поиск, R · скорочтение. Сведение и разведение пальцев меняет масштаб.</p>
-   <p>Скорочтение и аудио · пробел запускает или ставит на паузу, −/+ меняют темп.</p>${button('releases', 'Обновления на GitHub', 'recent', 'outline')}`,
-      )
+      return settings('help')
+    case 'settings':
+      return settings(arg)
     case 'prefs':
-      return preferences()
+      return settings()
     case 'applyColors':
       setColors()
       el('dialog .stack').scrollTop = paletteScroll
@@ -1707,6 +1962,7 @@ async function act(action) {
     case 'slim':
       slim = !slim
       theme()
+      armPanels()
       if (mode === 'reader') fit()
       return
     case 'chapter':
@@ -1722,6 +1978,17 @@ async function act(action) {
       historyPages = []
       return go(n)
     case 'reading':
+      pref.flow = n === 0
+      pref.spread = n === 2
+      historyPages = []
+      theme()
+      if (mode === 'reader') {
+        end = 0
+        reader()
+      }
+      typography()
+      el('dialog [data-a="reading:' + n + '"]')?.focus()
+      return
     case 'flow':
     case 'spread': {
       notice('')
@@ -1729,7 +1996,7 @@ async function act(action) {
       if (doc.graphic) pref.spread = !wasSpread
       else {
         const view =
-          a === 'reading' ? n : a === 'flow' ? (pref.flow ? 1 : 0) : pref.flow || !wasSpread ? 2 : 1
+          a === 'flow' ? (pref.flow ? 1 : 0) : pref.flow || !wasSpread ? 2 : 1
         pref.flow = view === 0
         pref.spread = view === 2
       }
@@ -1739,7 +2006,6 @@ async function act(action) {
         else {
           end = 0
           render()
-          if (a === 'reading') typography()
           if (pref.spread && !wideEnough()) spreadHint()
         }
       } catch (error) {
@@ -1752,7 +2018,8 @@ async function act(action) {
     case 'resetType':
       Object.assign(pref, typeDefaults)
       historyPages = []
-      render()
+      theme()
+      if (mode === 'reader') fit()
       return typography()
     case 'font':
       if (!doc.graphic) return typography()
@@ -1883,12 +2150,20 @@ document.onclick = (e) => {
 document.onkeydown = (e) => {
   let k = /^Key[A-Z]$/.test(e.code) ? e.code[3].toLowerCase() : e.key.toLowerCase(),
     a = ''
+  if (k === 'escape' && !modal.open && !el('#progress').hidden && !el('#cancelImport').hidden) {
+    e.preventDefault()
+    return el('#cancelImport').click()
+  }
   if (modal.open) {
     if (k === 'enter' && e.target.id === 'note') {
       e.preventDefault()
       dispatch('note')
     }
     return
+  }
+  if ((e.metaKey || e.ctrlKey) && (e.code === 'Comma' || k === ',')) {
+    e.preventDefault()
+    return dispatch('prefs')
   }
   if ((e.metaKey || e.ctrlKey) && k === 'q') {
     e.preventDefault()
@@ -1996,10 +2271,11 @@ document.addEventListener(
     if (!gestureAllowed() || e.target.closest?.('input,select,dialog')) return
     const dx = e.deltaX,
       dy = e.deltaY
+    if (!pref.swipe && Math.abs(dx) > Math.abs(dy)) return
     const delta = Math.abs(dx) > Math.abs(dy) ? dx : dy
     if (mode === 'reader' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault()
-      if (!pinching && dy) zoom(-Math.sign(dy))
+      if (!pinching && dy && (pref.pinch || !e.ctrlKey)) zoom(-Math.sign(dy))
       return
     }
     if (mode === 'reader' && doc.graphic && graphicZoom > 1) return
@@ -2053,6 +2329,7 @@ for (const name of ['gesturestart', 'gesturechange', 'gestureend']) {
       if (name === 'gestureend') pinching = false
       if (!gestureAllowed() || mode !== 'reader') return
       e.preventDefault()
+      if (!pref.pinch) return
       if (name === 'gesturestart') {
         pinch = sizeValue()
         pinching = true
@@ -2070,8 +2347,9 @@ window.addEventListener('resize', () => {
     historyPages = []
   }
 })
-narrow.addEventListener('change', () => {
-  if (mode === 'library') library()
+compactRail.addEventListener('change', () => {
+  expandedSmall = false
+  if (mode === 'library') updateRail()
 })
 
 window.beforeDrop = async () => {
@@ -2105,7 +2383,10 @@ window.finish = async () => {
 }
 async function init() {
   try {
-    await accept(await call('library'))
+    const data = await call('library')
+    group = [0, 1, 5, 0][pref.start]
+    await accept(data)
+    if (pref.start === 3 && !data.auto && !data.notice && mode === 'library' && last()) await open(last().id)
   } catch (e) {
     library()
     report(e)
