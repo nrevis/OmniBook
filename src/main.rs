@@ -188,7 +188,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let quit = || {
             let _ = view.evaluate_script("window.finish()");
         };
+        let set_focus = |active: bool| {
+            let _ = view.evaluate_script(&format!("window.setBookFocus?.({active})"));
+        };
         match event {
+            Event::WindowEvent {
+                event: WindowEvent::Focused(active),
+                ..
+            } if ready => set_focus(active),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -229,6 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "ready" => {
                         ready = true;
+                        set_focus(window.is_focused());
                         #[cfg(debug_assertions)]
                         if smoke {
                             if std::env::var_os("OMNI_BOOK_READER_SMOKE").is_some() {

@@ -1,12 +1,14 @@
 [package]
 name = "omni-book-reader"
-version = "0.14.0"
+version = "0.15.0"
 license = "MIT"
 edition = "2021"
 rust-version = "1.89"
 build = "../build.rs"
 
 [dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11"] }
 omni-book-core = { path = "../reader-core" }
 rfd = { version = "0.17", default-features = false }

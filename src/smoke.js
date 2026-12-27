@@ -30,6 +30,24 @@
       await act('close')
       await act('back')
     }
+    {
+      const page = document.documentElement
+      const desk = el('#desk')
+      const previous = page.classList.contains('book-inactive')
+      desk.style.minHeight = '300vh'
+      window.setBookFocus(true)
+      scrollTo(0, 120)
+      const width = desk.offsetWidth
+      const top = scrollY
+      window.dispatchEvent(new Event('blur'))
+      assert(page.matches('.book-inactive:has(#desk)'), 'inactive library')
+      assert(desk.offsetWidth === width && scrollY === top, 'stable library gutter')
+      window.dispatchEvent(new Event('focus'))
+      assert(!page.classList.contains('book-inactive') && scrollY === top, 'active library')
+      desk.style.minHeight = ''
+      scrollTo(0, 0)
+      window.setBookFocus(!previous)
+    }
     const b = books.find((b) => b.fmt === 'fb2') || books[0]
     assert(el('#sort') && el('#filter') && !el('[data-a="drawer"]'), 'single filter and sort')
     await act('prefs')

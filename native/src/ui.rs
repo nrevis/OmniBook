@@ -1,4 +1,4 @@
-//! Continuous reading on a local pixel axis. Only the visible paragraphs
+//! Reading on a local pixel axis. Only the visible paragraphs
 //! are shaped, so long books do not lose scroll precision or fill the GPU.
 use eframe::egui::{
     self, pos2, vec2, Color32, Context, FontFamily, FontId, Frame, Galley, Key, Modifiers, Pos2,
@@ -8,6 +8,11 @@ use omni_book_core::{byte_boundary, search, Document, Role};
 use std::ops::Range;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+#[path = "pages.rs"]
+mod pages;
+#[path = "pictures.rs"]
+mod pictures;
 
 const COLUMN: f32 = 730.0;
 const CHUNK: usize = 2048;
@@ -93,6 +98,9 @@ struct LineGroup {
     block: Block,
     origin: Pos2,
     galley: Arc<Galley>,
+    // origin always points at text, including for slices of one paragraph.
+    clip: Rect,
+    picture_height: f32,
     height: f32,
 }
 
@@ -133,6 +141,8 @@ impl Style {
             galley,
             height,
             origin: pos2(indent, 0.0),
+            clip: Rect::EVERYTHING,
+            picture_height: 0.0,
         }
     }
 }
@@ -160,7 +170,11 @@ impl LineGroup {
             }
             column -= row.glyphs.len();
         }
-        y
+        if y > 0.0 {
+            y + self.picture_height
+        } else {
+            0.0
+        }
     }
 
     fn highlight(&self, painter: &egui::Painter, range: &Range<usize>, color: Color32) {
@@ -224,7 +238,12 @@ impl Viewport {
             visible.clear();
             for &block in &blocks[self.first..] {
                 let mut group = shape(block);
-                group.origin += vec2(rect.left(), y);
+                group.origin += vec2(rect.left(), y + group.picture_height);
+                group.clip = rect.intersect(Rect::from_min_size(
+                    pos2(rect.left(), y),
+                    vec2(rect.width(), group.height),
+                ));
+
                 y += group.height;
                 if y <= rect.top() && self.first + 1 < blocks.len() {
                     self.first += 1;
@@ -275,8 +294,97 @@ impl SearchWorker {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum View {
+    #[default]
+    Scroll,
+    Page,
+    Spread,
+}
+
+impl View {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Scroll => "Прокрутка",
+            Self::Page => "Страница",
+            Self::Spread => "Разворот",
+        }
+    }
+
+    // Keep the requested view when resizing. A narrow window temporarily
+    // shows a single leaf, then returns to the spread without changing prefs.
+    fn columns(self, full: Rect, width: f32, size: f32) -> Vec<Rect> {
+        if self == Self::Scroll {
+            return vec![Rect::from_center_size(
+                full.center(),
+                vec2(
+                    width.min((full.width() - 40.).max(80.)),
+                    (full.height() - 24.).max(1.),
+                ),
+            )];
+        }
+        let margin = (full.width() * 0.042).clamp(20., 60.);
+        let gutter = (size * 2.45).clamp(48., 82.);
+        let area = full.shrink2(vec2(margin, (full.height() * 0.044).clamp(12., 36.)));
+        let col = (area.width() - gutter) * 0.5;
+        if self == Self::Spread && col >= (size * 12.).max(286.) {
+            let w = col.min(width);
+            let half = (gutter + w) * 0.5;
+            return [-half, half]
+                .map(|x| {
+                    Rect::from_center_size(
+                        area.center() + vec2(x, 0.),
+                        vec2(w, area.height().max(1.)),
+                    )
+                })
+                .to_vec();
+        }
+        vec![Rect::from_center_size(
+            area.center(),
+            vec2(width.min(area.width().max(80.)), area.height().max(1.)),
+        )]
+    }
+}
+
+// One wheel notch should turn a leaf immediately. A continuous swipe on a
+// trackpad can send many small events including a long inertial tail.
+#[derive(Default)]
+struct Wheel {
+    last: Option<f64>,
+    sum: f32,
+    direction: i32,
+}
+impl Wheel {
+    fn turn(&mut self, time: f64, amount: f32, discrete: bool) -> i32 {
+        if amount.abs() < 0.05 {
+            return 0;
+        }
+        let sign = amount.signum() as i32;
+        if discrete
+            || self.last.is_none_or(|t| time - t > 0.16)
+            || (self.direction != 0 && self.direction != sign && amount.abs() > 2.0)
+        {
+            self.direction = 0;
+            self.sum = 0.;
+        }
+        self.last = Some(time);
+        if self.direction != 0 {
+            return 0;
+        }
+        self.sum += amount;
+        if discrete || self.sum.abs() >= 18.0 {
+            self.direction = self.sum.signum() as i32;
+            return self.direction;
+        }
+        0
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 struct Appearance {
+    #[serde(default)]
+    view: View,
     dark: bool,
     serif: bool,
     size: f32,
@@ -304,6 +412,7 @@ impl Appearance {
             serde_json::from_reader::<_, Self>(file).ok()
         });
         let mut out = loaded.unwrap_or(Self {
+            view: View::Scroll,
             dark: ctx.style().visuals.dark_mode,
             serif: true,
             size: 23.0,
@@ -333,6 +442,13 @@ pub struct Reader {
     doc: Arc<Document>,
     blocks: Vec<Block>,
     viewport: Viewport,
+    pages: pages::Pages,
+    pictures: pictures::Pictures,
+    geometry: Option<(View, usize, f32)>,
+    wheel: Wheel,
+    turn: i32,
+    previous_page_view: View,
+    can_turn: [bool; 2],
     position: usize,
     jump: bool,
     open: bool,
@@ -364,6 +480,17 @@ impl Reader {
         Self {
             title,
             blocks: blocks(&doc),
+            pictures: pictures::Pictures::new(&doc),
+            pages: pages::Pages::default(),
+            geometry: None,
+            wheel: Wheel::default(),
+            turn: 0,
+            previous_page_view: if appearance.view == View::Spread {
+                View::Spread
+            } else {
+                View::Page
+            },
+            can_turn: [false, false],
             position: byte_boundary(&doc.body, position),
             doc: Arc::new(doc),
             viewport: Viewport::default(),
@@ -385,6 +512,18 @@ impl Reader {
             searching: false,
             back: None,
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn prepare_snapshot(&mut self, gallery: bool) {
+        if gallery {
+            self.pictures.open(self.position);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn image_count(&self) -> usize {
+        self.doc.images.len()
     }
 
     pub fn text(&self) -> &str {
@@ -421,6 +560,16 @@ impl Reader {
 
     fn go(&mut self, at: usize) {
         self.position = byte_boundary(self.text(), at);
+        self.jump = true;
+    }
+
+    fn change_view(&mut self, view: View) {
+        if view != View::Scroll {
+            self.previous_page_view = view;
+        }
+        self.appearance.view = view;
+        self.wheel = Wheel::default();
+        self.turn = 0;
         self.jump = true;
     }
 
@@ -521,7 +670,7 @@ impl Reader {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        let compact = ui.available_width() < 610.0;
+        let compact = ui.available_width() < 680.0;
         ui.spacing_mut().button_padding = vec2(9.0, 6.0);
         ui.spacing_mut().interact_size.y = 31.0;
         ui.style_mut()
@@ -570,7 +719,7 @@ impl Reader {
         );
         if let Some(at) = self.back {
             if ui
-                .button("←")
+                .button("‹")
                 .on_hover_text("Вернуться по ссылке")
                 .clicked()
             {
@@ -578,6 +727,57 @@ impl Reader {
                 self.back = None;
             }
         }
+        let mode = self.appearance.view;
+        let limited = mode == View::Spread
+            && self
+                .geometry
+                .is_some_and(|(v, n, _)| v == View::Spread && n == 1);
+        let label = if compact {
+            "Вид"
+        } else if limited {
+            "Страница"
+        } else {
+            mode.label()
+        };
+        let mode_color = if self.appearance.dark {
+            Color32::from_rgb(138, 208, 182)
+        } else {
+            Color32::from_rgb(31, 108, 90)
+        };
+        ui.menu_button(RichText::new(label).color(mode_color), |ui| {
+            ui.set_width(204.0);
+            for (view, key) in [(View::Scroll, "V"), (View::Page, ""), (View::Spread, "D")] {
+                if ui
+                    .add(
+                        egui::Button::new(view.label())
+                            .shortcut_text(key)
+                            .selected(view == mode),
+                    )
+                    .clicked()
+                {
+                    self.change_view(view);
+                    ui.close_menu();
+                }
+            }
+            if limited {
+                ui.small("Расширьте окно, чтобы увидеть две страницы.");
+            }
+            if !self.doc.images.is_empty() {
+                ui.separator();
+                if ui
+                    .add(
+                        egui::Button::new(format!("Иллюстрации · {}", self.doc.images.len()))
+                            .shortcut_text("I"),
+                    )
+                    .clicked()
+                {
+                    self.pictures.open(self.position);
+                    ui.close_menu();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Режим чтения · V / D");
         let center = ui.max_rect().center();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.menu_button(RichText::new("Аа").size(17.0), |ui| {
@@ -655,6 +855,9 @@ impl Reader {
     }
 
     fn footer(&mut self, ui: &mut Ui, accent: Color32) {
+        // Buttons and a continuous progress bar use the same height. A
+        // transient notice must not repaginate the book under the reader.
+        ui.set_min_height(28.);
         let progress = self.position as f32 / self.text().len().max(1) as f32;
         let chapter = self.chapter();
         let label = self
@@ -662,8 +865,25 @@ impl Reader {
             .chapters
             .get(chapter)
             .map_or(self.title.as_str(), |(name, _)| name);
-        let width = ui.available_width();
-        let w = (width * 0.34).min(255.0);
+        if self.appearance.view != View::Scroll {
+            for (i, label) in ["‹", "›"].into_iter().enumerate() {
+                if ui
+                    .add_enabled(
+                        self.can_turn[i],
+                        egui::Button::new(RichText::new(label).size(20.)).min_size(vec2(32., 24.)),
+                    )
+                    .on_hover_text(if i == 0 {
+                        "Назад · Page Up"
+                    } else {
+                        "Вперёд · Page Down"
+                    })
+                    .clicked()
+                {
+                    self.turn = if i == 0 { -1 } else { 1 };
+                }
+            }
+        }
+        let w = (ui.available_width() * 0.34).min(255.0);
         ui.allocate_ui(vec2(w, 24.0), |ui| {
             ui.add(egui::Label::new(RichText::new(label).size(14.0).color(accent)).truncate())
                 .on_hover_text(label);
@@ -715,6 +935,28 @@ impl Reader {
         if ctx.wants_keyboard_input() {
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D)) {
+            self.change_view(if self.appearance.view == View::Spread {
+                View::Page
+            } else {
+                View::Spread
+            });
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V)) {
+            self.change_view(if self.appearance.view == View::Scroll {
+                self.previous_page_view
+            } else {
+                View::Scroll
+            });
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::I)) {
+            if self.doc.images.is_empty() {
+                self.notice("В этой книге нет иллюстраций".into());
+            } else {
+                self.pictures.open(self.position);
+                return;
+            }
+        }
         if ctx.input(|i| i.key_pressed(Key::Home)) {
             self.go(0);
         }
@@ -742,9 +984,21 @@ impl Reader {
         let hit = |point: Pos2| {
             groups
                 .iter()
-                .find(|g| g.origin.y + g.height >= point.y)
-                .or_else(|| groups.last())
-                .map_or(0, |g| g.byte(point))
+                .filter(|g| g.clip.is_positive())
+                .min_by(|a, b| {
+                    a.clip
+                        .distance_sq_to_pos(point)
+                        .total_cmp(&b.clip.distance_sq_to_pos(point))
+                })
+                .map_or(self.position, |g| {
+                    let mut p = g.clip.clamp(point);
+                    p.y = p.y.min(g.clip.bottom() - 0.5);
+                    if p.y < g.origin.y {
+                        g.block.start as usize
+                    } else {
+                        g.byte(p)
+                    }
+                })
         };
         if response.drag_started() {
             if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
@@ -792,15 +1046,44 @@ impl Reader {
         let response = ui
             .allocate_rect(full, Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::Text);
-        let width = self.appearance.width.min((full.width() - 40.0).max(80.0));
-        let rect =
-            Rect::from_center_size(full.center(), vec2(width, (full.height() - 24.0).max(1.0)));
+        let mode = self.appearance.view;
+        let columns = mode.columns(full, self.appearance.width, self.appearance.size);
+        let rect = columns[0];
+        let width = rect.width();
         let ctx = ui.ctx();
         let mut delta = if response.hovered() {
             -ctx.input(|i| i.smooth_scroll_delta.y)
         } else {
             0.0
         };
+        let mut turn = std::mem::take(&mut self.turn);
+        if mode != View::Scroll && response.hovered() {
+            ctx.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                    } = event
+                    {
+                        if modifiers.command || modifiers.ctrl {
+                            continue;
+                        }
+                        let motion = if delta.x.abs() > delta.y.abs() {
+                            -delta.x
+                        } else {
+                            -delta.y
+                        };
+                        let step =
+                            self.wheel
+                                .turn(i.time, motion, *unit != egui::MouseWheelUnit::Point);
+                        if step != 0 {
+                            turn = step;
+                        }
+                    }
+                }
+            });
+        }
         if !ctx.wants_keyboard_input() {
             ctx.input(|i| {
                 let page = (rect.height() - self.appearance.size * self.appearance.spacing * 1.5)
@@ -810,18 +1093,22 @@ impl Reader {
                     || (i.key_pressed(Key::Space) && !i.modifiers.shift)
                 {
                     delta += page;
+                    turn = 1;
                 }
                 if i.key_pressed(Key::PageUp)
                     || i.key_pressed(Key::ArrowLeft)
                     || (i.key_pressed(Key::Space) && i.modifiers.shift)
                 {
                     delta -= page;
+                    turn = -1;
                 }
                 if i.key_pressed(Key::ArrowDown) {
                     delta += self.appearance.size * self.appearance.spacing;
+                    turn = 1;
                 }
                 if i.key_pressed(Key::ArrowUp) {
                     delta -= self.appearance.size * self.appearance.spacing;
+                    turn = -1;
                 }
             });
         }
@@ -831,30 +1118,94 @@ impl Reader {
             spacing: self.appearance.spacing,
             serif: self.appearance.serif && ctx.fonts(|f| f.families().contains(&serif())),
         };
-        let reflow = self.jump || self.viewport.style != Some(style);
-        let groups = self.viewport.layout(
-            &self.blocks,
-            rect,
-            reflow.then_some(self.position),
-            delta,
-            |b| style.shape(ctx, &self.doc.body, b),
-        );
-        self.jump = false;
-        self.viewport.style = Some(style);
-        if delta != 0.0 {
-            if let Some(g) = groups
-                .iter()
-                .find(|g| g.origin.y + g.galley.size().y > rect.top())
-            {
-                self.position = g.byte(pos2(rect.left(), rect.top()));
+        let geometry = (mode, columns.len(), rect.height());
+        let reflow =
+            self.jump || self.viewport.style != Some(style) || self.geometry != Some(geometry);
+        let at = reflow.then_some(self.position);
+        let shape = |block| {
+            let mut group = style.shape(ctx, &self.doc.body, block);
+            let line = group
+                .galley
+                .rows
+                .first()
+                .map_or(style.size, |r| r.rect.height());
+            let limit = (rect.height() * 0.46).min((rect.height() - line - 2.).max(0.));
+            group.picture_height = self.pictures.height(block.start as usize, width, limit);
+            group.height += group.picture_height;
+            group
+        };
+        let groups = if mode == View::Scroll {
+            let groups = self.viewport.layout(&self.blocks, rect, at, delta, shape);
+            if delta != 0.0 {
+                if let Some(g) = groups
+                    .iter()
+                    .find(|g| g.origin.y + g.galley.size().y > rect.top())
+                {
+                    self.position = if g.origin.y > rect.top() {
+                        g.block.start as usize
+                    } else {
+                        g.byte(pos2(rect.left(), rect.top()))
+                    };
+                }
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
-        }
+            groups
+        } else {
+            if columns.len() == 2 {
+                let mid = full.center().x;
+                // Draw a quiet spine outside the text columns.
+                let shade = if self.appearance.dark {
+                    Color32::BLACK
+                } else {
+                    Color32::from_rgb(91, 70, 44)
+                };
+                for i in 0..15 {
+                    let alpha = (15 - i) as f32 / 15.;
+                    for d in [-1., 1.] {
+                        let x = mid + d * (i as f32 + 0.5);
+                        ui.painter().line_segment(
+                            [pos2(x, full.top()), pos2(x, full.bottom())],
+                            (1., shade.gamma_multiply(alpha * alpha * 0.095)),
+                        );
+                    }
+                }
+                ui.painter()
+                    .vline(mid, full.y_range(), (1., shade.gamma_multiply(0.18)));
+            }
+            let spread = self.pages.layout(&self.blocks, &columns, at, turn, shape);
+            let navigation = [spread.has_prev, spread.has_next];
+            if navigation != self.can_turn || reflow || turn != 0 {
+                ctx.request_repaint();
+            }
+            self.can_turn = navigation;
+            if spread.moved && !spread.groups.is_empty() {
+                self.position = spread.start;
+            }
+            spread.groups
+        };
+        self.jump = false;
+        self.geometry = Some(geometry);
+        self.viewport.style = Some(style);
         self.interact(ui, &response, &groups);
-        let painter = ui.painter_at(rect);
         let highlight = accent.gamma_multiply(0.28);
         let mut follow = None;
         for g in groups {
+            if !g.clip.is_positive() {
+                continue;
+            }
+            let painter = ui.painter_at(g.clip);
+            if g.picture_height > 0. {
+                let top = g.origin.y - g.picture_height;
+                let image = Rect::from_min_size(
+                    pos2(g.clip.left(), top),
+                    vec2(g.clip.width(), g.picture_height),
+                );
+                let clip = ui.clip_rect();
+                ui.set_clip_rect(clip.intersect(g.clip));
+                self.pictures
+                    .paint(ui, &self.doc, g.block.start as usize, image, accent);
+                ui.set_clip_rect(clip);
+            }
             if self.finding {
                 let b = g.block.range();
                 let start = self.hits.partition_point(|h| h.end <= b.start);
@@ -890,8 +1241,9 @@ impl Reader {
                     let range = *at + i..*at + i + label.len();
                     g.highlight(&painter, &range, accent.gamma_multiply(0.14));
                     if response.hover_pos().is_some_and(|p| {
-                        p.y >= g.origin.y
-                            && p.y < g.origin.y + g.height
+                        g.clip.contains(p)
+                            && p.y >= g.origin.y
+                            && p.y < g.origin.y + g.galley.size().y
                             && range.contains(&g.byte(p))
                     }) {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -916,7 +1268,9 @@ impl Reader {
     }
 
     pub fn show(&mut self, ctx: &Context) {
-        self.keys(ctx);
+        if !self.pictures.is_open() {
+            self.keys(ctx);
+        }
         let (paper, panel, ink, accent) = if self.appearance.dark {
             (
                 Color32::from_rgb(27, 31, 34),
@@ -939,6 +1293,10 @@ impl Reader {
                 egui::Visuals::light()
             });
         }
+        if self.pictures.is_open() {
+            self.pictures.show(ctx, &self.doc);
+            return;
+        }
         let frame = Frame::new()
             .fill(panel)
             .inner_margin(egui::Margin::symmetric(14, 7));
@@ -957,7 +1315,20 @@ impl Reader {
                 if let Some((msg, time)) = &self.notice {
                     let timeout = Duration::from_secs(5);
                     if let Some(left) = timeout.checked_sub(time.elapsed()) {
-                        ui.colored_label(accent, msg);
+                        egui::Area::new(egui::Id::new("notice"))
+                            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0., -50.))
+                            .order(egui::Order::Foreground)
+                            .interactable(false)
+                            .show(ctx, |ui| {
+                                ui.set_max_width((ctx.screen_rect().width() - 60.).max(240.));
+                                egui::Frame::new()
+                                    .fill(panel)
+                                    .corner_radius(6)
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.colored_label(accent, msg);
+                                    });
+                            });
                         ctx.request_repaint_after(left);
                     } else {
                         self.notice = None;
@@ -986,6 +1357,7 @@ mod tests {
         reader.save_appearance(&ctx);
         assert!(!path.exists());
         let chosen = Appearance {
+            view: View::Spread,
             dark: !reader.appearance.dark,
             serif: false,
             size: 31.0,
@@ -1146,5 +1518,131 @@ mod tests {
         assert!(reader.position() > offset);
         let _ = draw(&mut reader, 420.0, vec![key(Key::Home)]);
         assert_eq!(reader.position(), 0);
+    }
+    #[test]
+    fn page_controls_reflow_and_boundary_events_keep_their_source_anchor() {
+        let ctx = Context::default();
+        let data = "Начало. Здесь будет много текста.\n\nТихое море и скалы. 🌊\n".repeat(200);
+        let doc = Document::plain(data.into_bytes(), true).unwrap();
+        let mut reader = Reader::from_context(&ctx, "Тест".into(), doc, 0);
+        let mut draw = |width, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 540.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| reader.show(ctx),
+            );
+            (
+                reader.position,
+                reader.geometry.unwrap(),
+                reader.appearance.view,
+            )
+        };
+        draw(1024., vec![]);
+        let start = draw(1024., vec![key(Key::D)]);
+        assert_eq!(start.1 .1, 2);
+        let page = draw(1024., vec![key(Key::PageDown)]);
+        assert!(page.0 > 0);
+        assert_eq!(draw(1024., vec![key(Key::PageUp)]).0, start.0);
+        assert_eq!(draw(1024., vec![key(Key::ArrowRight)]).0, page.0);
+        let narrow = draw(420., vec![]);
+        assert_eq!((narrow.0, narrow.1 .1, narrow.2), (page.0, 1, View::Spread));
+        assert_eq!(draw(1024., vec![]), page);
+        let flow = draw(1024., vec![key(Key::V)]);
+        assert_eq!((flow.0, flow.2), (page.0, View::Scroll));
+        assert_eq!(draw(1024., vec![key(Key::V)]), page);
+        let single = draw(1024., vec![key(Key::D)]);
+        assert_eq!((single.0, single.1 .1, single.2), (page.0, 1, View::Page));
+        let end = draw(1024., vec![key(Key::End)]);
+        assert_eq!(draw(1024., vec![key(Key::ArrowRight)]), end);
+        assert!(draw(1024., vec![key(Key::ArrowLeft)]).0 < end.0);
+    }
+
+    #[test]
+    fn wheel_distinguishes_notches_from_a_swipe_and_its_inertia() {
+        let mut wheel = Wheel::default();
+        assert_eq!(wheel.turn(0., 6., false), 0);
+        assert_eq!(wheel.turn(0.02, 16., false), 1);
+        for i in 1..25 {
+            assert_eq!(wheel.turn(0.02 + i as f64 * 0.02, 35., false), 0);
+        }
+        assert_eq!(wheel.turn(0.54, -42., false), -1);
+        assert_eq!(wheel.turn(1., -40., false), -1);
+        assert_eq!(wheel.turn(1.02, 1., true), 1);
+        assert_eq!(wheel.turn(1.04, 1., true), 1);
+    }
+
+    #[test]
+    fn old_preferences_default_to_continuous_text() {
+        let before = r#"{"dark":true,"serif":false,"size":26,"width":710,"spacing":1.5}"#;
+        let appearance: Appearance = serde_json::from_str(before).unwrap();
+        assert_eq!(appearance.view, View::Scroll);
+        assert!(appearance.dark && !appearance.serif);
+        assert_eq!(appearance.size, 26.);
+    }
+
+    #[test]
+    fn image_viewer_above_the_text_releases_escape_without_closing_the_book() {
+        use base64::Engine;
+        let ctx = Context::default();
+        let mut doc = Document::plain(
+            "Северное море.\nГлава 2. Снег\n".repeat(100).into_bytes(),
+            true,
+        )
+        .unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(200, 100)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        );
+        doc.images.push((0, url.clone(), "Маяк".to_string()));
+        doc.images
+            .push((doc.chapters[1].1, url, "Море".to_string()));
+        let mut reader = Reader::from_context(&ctx, "Тест".into(), doc, 0);
+        reader.change_view(View::Spread);
+        let draw = |r: &mut Reader, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 650.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| r.show(ctx),
+            );
+        };
+        draw(&mut reader, vec![]);
+        draw(&mut reader, vec![]);
+        let pos = pos2(236., 118.);
+        for pressed in [true, false] {
+            draw(
+                &mut reader,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(reader.pictures.is_open());
+        for command in [Key::ArrowRight, Key::Plus, Key::Escape] {
+            draw(&mut reader, vec![key(command)]);
+        }
+        assert!(!reader.pictures.is_open());
+        assert_eq!(reader.position, 0);
+        assert_eq!(reader.appearance.view, View::Spread);
+        reader.selection = 0.."Северное".len();
+        draw(&mut reader, vec![key(Key::I)]);
+        assert!(reader.pictures.is_open());
+        draw(&mut reader, vec![key(Key::Escape)]);
+        assert_eq!(reader.selection, 0.."Северное".len());
     }
 }

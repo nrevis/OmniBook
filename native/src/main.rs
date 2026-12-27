@@ -53,7 +53,7 @@ fn load(request: Request) -> Result<Loaded, String> {
     }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = resolve(&book, dir.path())?;
-    let text = content::read(&book, &file, dir.path(), |_| None)?;
+    let text = content::read_with_media(&book, &file, dir.path(), |_| None, true)?;
     if !existing {
         book.info = text.info.clone();
     }
@@ -145,7 +145,9 @@ struct App {
     pending: Option<Pending>,
     error: String,
     #[cfg(debug_assertions)]
-    frames: u32,
+    capture: Option<Instant>,
+    #[cfg(debug_assertions)]
+    requested: bool,
 }
 
 impl App {
@@ -289,8 +291,21 @@ impl eframe::App for App {
 impl App {
     // Capture only the test window's own framebuffer inside a disposable home.
     fn smoke(&mut self, ctx: &egui::Context) {
-        self.frames += 1;
-        if self.frames == 6 {
+        // The illustration loader decodes outside the event loop. Give it
+        // time to upload thumbnails before capturing the test window.
+        if self.capture.is_none() {
+            if let Some((_, reader)) = &mut self.active {
+                let gallery = std::env::var("OMNI_BOOK_READER_SMOKE").as_deref() == Ok("gallery");
+                reader.prepare_snapshot(gallery);
+            }
+            self.capture = Some(Instant::now());
+        }
+        if !self.requested
+            && self
+                .capture
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(460))
+        {
+            self.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
         let image = ctx.input(|i| {
@@ -305,11 +320,16 @@ impl App {
                 data.extend_from_slice(&p.to_array()[..3]);
             }
             let shot = std::env::temp_dir().join("reader.ppm");
-            fs::write(shot, data).unwrap();
+            use std::io::Write;
+            fs::File::create_new(shot)
+                .unwrap()
+                .write_all(&data)
+                .unwrap();
             if let Some((session, reader)) = &mut self.active {
                 session
                     .store(reader.text(), reader.position(), true)
                     .unwrap();
+                println!("ILLUSTRATIONS {}", reader.image_count());
                 println!(
                     "READER OK {} {} {}",
                     identity(&session.book),
@@ -321,7 +341,7 @@ impl App {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        ctx.request_repaint();
+        ctx.request_repaint_after(Duration::from_millis(15));
     }
 }
 

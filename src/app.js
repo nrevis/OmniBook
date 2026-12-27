@@ -776,6 +776,18 @@ function updateRail() {
   toggle.setAttribute('aria-label', toggle.title)
   toggle.setAttribute('aria-expanded', String(full))
 }
+// Both the top-level window and its embedded document can lose focus. Keep
+// the width of a classic scrollbar while hiding it, so tiles never reflow.
+window.setBookFocus = (active) => {
+  const page = document.documentElement
+  if (!active && !page.classList.contains('book-inactive')) {
+    page.style.setProperty('--book-gutter', Math.max(0, innerWidth - page.clientWidth) + 'px')
+  }
+  page.classList.toggle('book-inactive', !active)
+}
+window.addEventListener('blur', () => window.setBookFocus(false))
+window.addEventListener('focus', () => window.setBookFocus(true))
+document.addEventListener('visibilitychange', () => window.setBookFocus(!document.hidden && document.hasFocus()))
 function library() {
   useProfile(null, null)
   mode = 'library'

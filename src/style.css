@@ -2326,3 +2326,23 @@ dialog .stack .toolcheck input {
     right: 6px;
   }
 }
+
+/* Only the library scrolls the root document. Don't touch book pages or dialogs. */
+html.book-inactive:has(#desk) {
+  scrollbar-width: none;
+  padding-inline-end: var(--book-gutter, 0px);
+}
+html.book-inactive:has(#desk)::-webkit-scrollbar {
+  display: none;
+}
+.book-inactive #desk aside,
+.book-inactive #desk aside nav {
+  scrollbar-color: transparent transparent;
+}
+.book-inactive #desk aside::-webkit-scrollbar-thumb,
+.book-inactive #desk aside nav::-webkit-scrollbar-thumb,
+.book-inactive #desk aside::-webkit-scrollbar-track,
+.book-inactive #desk aside nav::-webkit-scrollbar-track {
+  background: transparent;
+  border-color: transparent;
+}
