@@ -93,3 +93,64 @@ fn set_text_position(b: &mut Book, text: &str, position: usize) {
     b.total = (b.text_bytes.div_ceil(2500) as u32).max(1);
     b.page = (1 + b.pos as u32 / 2500).min(b.total);
 }
+
+// Both desktop clients use byte offsets here. The WebView converts its UTF-16
+// selection before entering this transaction. Never replace the marks vector
+// from a window snapshot: another reader may have just appended a note.
+struct QuoteEdit<'a> {
+    range: std::ops::Range<usize>,
+    note: &'a str,
+    color: Option<Option<u32>>,
+    previous: Option<&'a str>,
+    previous_color: Option<Option<u32>>,
+    remove: bool,
+}
+
+impl QuoteEdit<'_> {
+    fn apply(self, b: &mut Book, text: &str) -> io::Result<()> {
+        let changed = || io::Error::other("Цитата уже изменилась. Откройте книгу заново");
+        let (pos, end) = (self.range.start, self.range.end);
+        let excerpt = text
+            .get(self.range)
+            .filter(|s| s.len() <= 32000 && !s.trim().is_empty())
+            .ok_or_else(|| io::Error::other("Уменьшите выделение или выберите другой фрагмент"))?;
+        let note = self.note.trim().chars().take(4000).collect::<String>();
+        let index = b
+            .marks
+            .iter()
+            .position(|m| m.kind == "desktop-quote" && m.text && m.pos == pos && m.end == end);
+        if let Some(i) = index {
+            let mark = &mut b.marks[i];
+            if mark.excerpt != excerpt
+                || self.previous != Some(&mark.comment)
+                || self.previous_color.is_some_and(|c| c != mark.color)
+            {
+                return Err(changed());
+            }
+            if self.remove {
+                b.marks.remove(i);
+            } else {
+                mark.comment = note;
+                if let Some(color) = self.color {
+                    mark.color = color;
+                }
+            }
+        } else if self.previous.is_none() && !self.remove {
+            b.marks.push(Mark {
+                text: true,
+                pos,
+                end,
+                kind: "desktop-quote".into(),
+                color: self.color.flatten(),
+                label: excerpt.chars().take(90).collect(),
+                excerpt: excerpt.to_string(),
+                comment: note,
+                page: b.page,
+                ..Mark::default()
+            });
+        } else {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}

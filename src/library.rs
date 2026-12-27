@@ -15,6 +15,41 @@ fn sources() -> io::Result<source_paths::Sources> {
 fn sound_path() -> io::Result<PathBuf> {
     Ok(root()?.join("audiobooks.json"))
 }
+fn speed_settings(write: Option<&Value>) -> io::Result<Value> {
+    let path = root()?.join("speed-reading.json");
+    let invalid = || io::Error::other("Некорректные настройки скорочтения");
+    const LIMIT: u64 = 32768;
+    if let Some(value) = write {
+        let fields = value.as_object().ok_or_else(invalid)?;
+        if fields.is_empty() || fields.values().any(|v| v.is_array() || v.is_object()) {
+            return Err(invalid());
+        }
+        let data = serde_json::to_vec(value)?;
+        if data.len() as u64 > LIMIT {
+            return Err(invalid());
+        }
+        let dir = root()?;
+        fs::create_dir_all(&dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        std::io::Write::write_all(&mut file, &data)?;
+        file.persist(path)?;
+        return Ok(Value::Bool(true));
+    }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(invalid());
+    }
+    let value: Value = serde_json::from_reader(file)?;
+    if !value.is_object() {
+        return Err(invalid());
+    }
+    Ok(value)
+}
 fn validate(active: &str, v: &Value) -> io::Result<()> {
     if v["id"].as_str() != Some(active) {
         return Err(io::Error::other("Книга уже закрыта"));
@@ -492,74 +527,30 @@ impl Library {
                 .ok_or_else(|| io::Error::other("Выделите фрагмент текста"))
         };
         let (pos, end) = (offset("at")?, offset("end")?);
-        if end <= pos || end - pos > 32000 || c.text()[pos..end].trim().is_empty() {
-            return Err(io::Error::other(
-                "Уменьшите выделение или выберите другой фрагмент",
-            ));
-        }
-        let excerpt = &c.text()[pos..end];
-        let color = match v.get("color") {
-            None => None,
-            Some(Value::Null) => Some(None),
-            Some(value) => Some(Some(
-                value
-                    .as_u64()
-                    .filter(|v| *v <= 0xffffff)
-                    .ok_or_else(|| io::Error::other("Некорректный цвет цитаты"))?
-                    as u32,
-            )),
+        let color = |key: &str| match v.get(key) {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(None)),
+            Some(value) => value
+                .as_u64()
+                .filter(|v| *v <= 0xffffff)
+                .map(|rgb| Some(Some(rgb as u32)))
+                .ok_or_else(|| io::Error::other("Некорректный цвет цитаты")),
         };
-        let note = v["note"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(4000)
-            .collect::<String>();
-        let mut result = None;
+        let edit = QuoteEdit {
+            range: pos..end,
+            note: v["note"].as_str().unwrap_or(""),
+            color: color("color")?,
+            previous: v["previous"].as_str(),
+            previous_color: color("previousColor")?,
+            remove: v["remove"] == true,
+        };
+        let mut result = Err(io::Error::other("Книга уже закрыта"));
         update(|rows| {
-            let Some(b) = rows.iter_mut().find(|b| identity(b) == c.id) else {
-                return;
-            };
-            let old = b
-                .marks
-                .iter()
-                .position(|m| m.kind == "desktop-quote" && m.text && m.pos == pos && m.end == end);
-            if let Some(i) = old {
-                if b.marks[i].excerpt != excerpt
-                    || v.get("previousColor")
-                        .is_some_and(|old| *old != json!(b.marks[i].color))
-                    || v["previous"].as_str() != Some(&b.marks[i].comment)
-                {
-                    return;
-                }
-                if v["remove"] == true {
-                    b.marks.remove(i);
-                } else {
-                    b.marks[i].comment = note;
-                    if let Some(chosen) = color {
-                        b.marks[i].color = chosen;
-                    }
-                }
-            } else if v["previous"].is_null() && v["remove"] != true {
-                b.marks.push(Mark {
-                    text: true,
-                    pos,
-                    end,
-                    kind: "desktop-quote".into(),
-                    color: color.flatten(),
-                    label: excerpt.chars().take(90).collect(),
-                    excerpt: excerpt.to_string(),
-                    comment: note,
-                    page: b.page,
-                    ..Mark::default()
-                });
-            } else {
-                return;
+            if let Some(b) = rows.iter_mut().find(|b| identity(b) == c.id) {
+                result = edit.apply(b, c.text()).map(|()| c.marks(b));
             }
-            result = Some(c.marks(b));
         })?;
-        result.ok_or_else(|| io::Error::other("Цитата уже изменилась. Откройте книгу заново"))
+        result
     }
     fn edit(&self, id: &str, v: &Value) -> io::Result<Value> {
         let active = self
@@ -609,6 +600,8 @@ impl Library {
         let id = v["id"].as_str().unwrap_or("");
         let action = v["action"].as_str().unwrap_or("");
         match action {
+            "speedGet" => speed_settings(None),
+            "speedSet" => speed_settings(Some(&v["value"])),
             "library" => self.list(),
             "refresh" => self.import(sources()?.load()?),
             "folder" | "books" => self.import(paths),
@@ -789,6 +782,23 @@ fn bundled_page(exe: PathBuf, path: &Path, target: &Path, n: u32) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_speed_profile_round_trip_does_not_replace_valid_settings_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        TEST_CATALOG.with(|p| *p.borrow_mut() = Some(dir.path().join("books.json")));
+        assert!(speed_settings(None).unwrap().is_null());
+        let v = json!({"wpm": 403, "show_guide": false, "mode":"phrase"});
+        assert_eq!(speed_settings(Some(&v)).unwrap(), json!(true));
+        for broken in [
+            json!({"wpm": []}),
+            json!(false),
+            json!({"key":"x".repeat(33000)}),
+        ] {
+            assert!(speed_settings(Some(&broken)).is_err());
+        }
+        assert_eq!(speed_settings(None).unwrap(), v);
+    }
+
     #[test]
     fn late_browser_event_cannot_rewind_a_native_session() {
         let dir = tempfile::tempdir().unwrap();

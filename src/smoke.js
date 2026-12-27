@@ -54,6 +54,14 @@
     assert(el('dialog [data-a="settings:reading"]'), 'settings')
     await act('settings:speed')
     assert(el('#opt-warmup') && el('#opt-difficult') && el('#opt-rewind'), 'advanced reading')
+    assert(el('#rs-demo b') && el('[data-speed="guide_width_dp"]'), 'live preview')
+    const guideSize = el('#opt-guide_width_dp')
+    guideSize.value = 3
+    guideSize.dispatchEvent(new Event('input', { bubbles:true }))
+    assert(el('#rs-demo .rs-guide').style.getPropertyValue('--rs-stroke') === '3px', 'guide width')
+    guideSize.dispatchEvent(new Event('change', {bubbles:true}))
+    await speedTools.load()
+    assert((await call('speedGet')).guide_width_dp === 3, 'shared speed settings')
     await act('close')
     {
       const state = pref.rail
@@ -92,7 +100,7 @@
     getSelection().removeAllRanges()
     getSelection().addRange(range)
     await wait(100)
-    assert(el('.save-quote'), 'selection tools')
+    assert(el('.save-quote [data-a^="speed:"]'), 'speed from selection')
     await act('tool:quote')
     el('#quoteText').value = 'Пример цитаты'
     el('#opt-autoTint').checked = false
@@ -155,18 +163,33 @@
     await saveBook(true, 'Тест 📖')
     await act('speed')
     await act('tool:menu')
+    el('#opt-mode').value = 'phrase'
+    el('#opt-pacing_mode').value = 'constant'
+    el('#opt-adaptive_chunk_size').checked = false
+    el('#opt-warmup').checked = false
+    el('#opt-chapter_intro_ms').value = 0
     el('#opt-words').value = 3
     await act('tool:speed-save')
-    const tools = window.readerTools
+    const tools = speedTools
     const sample = 'День один. День два три\nРаздел'
     assert(tools.wordEnd(sample, 0, 4) === 10, 'sentence break')
     assert(tools.previousWord(sample, 24) === 11, 'previous group')
     assert(tools.wordDelay(sample, 11, 23, 300) === 600, 'phrase duration')
     await act('tool:menu')
+    assert(el('#opt-guide_width_dp').value === '3', 'guide setting survives reopening')
+    el('#opt-mode').value = 'rsvp'
     el('#opt-words').value = 1
+    el('#opt-progress_mode').value = 'both'
+    el('#opt-image_pause_ms').value = 500
     await act('tool:speed-save')
+    assert(!el('#rs-chapter').hidden && el('#rs-preview .rs-here'), 'chapter progress and pause text')
+    const startSpeed = at
+    await act('step:1')
+    assert(at > startSpeed, 'step forward')
+    await act('step:-1')
+    assert(at === startSpeed, 'back to same word')
     run()
-    await wait(500)
+    for (let i = 0; i < 30 && at <= 24; i++) await wait(100)
     stop()
     const pos = at
     assert(pos > 24, 'speed')

@@ -98,7 +98,6 @@ let doc = null,
   at = 0,
   end = 0,
   clock = 0,
-  wordTimer = 0,
   saver = 0,
   slim = false,
   historyPages = [],
@@ -364,7 +363,7 @@ const storage = {
   sort: 0,
   flow: true,
   ...typeDefaults,
-  wpm: 280,
+  wpm: 350,
   custom: ['#f5f2ea', '#fffdf8', '#29261f', '#715634'],
 }
 try {
@@ -393,7 +392,7 @@ try {
   for (const [key, , min, max] of typeFields) {
     if (Number.isInteger(saved[key]) && saved[key] >= min && saved[key] <= max) storage[key] = saved[key]
   }
-  if (Number.isInteger(saved.wpm) && saved.wpm >= 60 && saved.wpm <= 1200) storage.wpm = saved.wpm
+  if (Number.isInteger(saved.wpm) && saved.wpm >= 60 && saved.wpm <= 3000) storage.wpm = saved.wpm
   if (
     Array.isArray(saved.custom) &&
     saved.custom.length === 4 &&
@@ -414,7 +413,7 @@ function loadProfile(id) {
     const saved = JSON.parse(localStorage.getItem(profileKey(id)))
     if (!saved) return null
     const values = readingValues(saved)
-    for (const [k, , min, max] of [...typeFields, ['family', '', 0, 5], ['wpm', '', 60, 1200]]) {
+    for (const [k, , min, max] of [...typeFields, ['family', '', 0, 5], ['wpm', '', 60, 3000]]) {
       if (!Number.isInteger(values[k]) || values[k] < min || values[k] > max) return null
     }
     for (const key of ['flow', 'spread', 'justify', 'hyphens', 'center'])
@@ -508,7 +507,7 @@ function settingsWindow(page, heading, content) {
   }
 }
 function settings(page = 'general') {
-  if (page === 'speed') return window.readerTools.speedSettings(true)
+  if (page === 'speed') return speedTools.settings()
   if (page === 'appearance') return preferences()
   if (page === 'reading') return typography()
   if (page === 'help') return settingsWindow(
@@ -517,7 +516,7 @@ function settings(page = 'general') {
       '<p>⌘ / Ctrl + , · настройки<br>⌘ / Ctrl + O · открыть книги<br>F5 · обновить папки<br>W · вид библиотеки<br>F11 · на весь экран<br>Esc · вернуться</p>' +
       '<h3>Чтение</h3>' +
       '<p>A · текст и чтение<br>V · прокрутка<br>D · разворот<br>H · скрыть или вернуть панели<br>B · закладка<br>⌘ / Ctrl + F · поиск<br>R · скорочтение</p>' +
-      '<h3>Скорочтение и аудио</h3><p>Пробел · пуск и пауза<br>− / + · темп</p>' +
+      '<h3>Скорочтение и аудио</h3><p>Пробел · пуск и пауза<br>− / + · темп<br>← / → · фраза<br>↑ / ↓ · предложение<br>H · скрыть панели<br>Esc · вернуться к тексту</p>' +
       button('releases', 'Обновления на GitHub', 'recent', 'outline'),
   )
   if (page === 'controls') return settingsWindow(
@@ -970,9 +969,7 @@ function leaveMode() {
   window.readerTools?.leaving?.()
 }
 function stop() {
-  clearTimeout(wordTimer)
-  wordTimer = 0
-  if (el('#run')) el('#run').innerHTML = icon('play') + 'Читать'
+  speedTools.stop()
 }
 async function open(id, speed = false) {
   if (!id) return
@@ -991,6 +988,7 @@ async function open(id, speed = false) {
   title(b.title)
   if (mode === 'library') scroll = scrollY
   book = b
+  if (speed && data.body) await speedTools.load()
   replaceDocument(data, speed)
   await saveBook()
 }
@@ -1036,7 +1034,7 @@ function chapter(position = at) {
   return Math.max(0, lowerBound(doc.chapters.length, (i) => doc.chapters[i][1] > position) - 1)
 }
 const focusButtons = () =>
-  settingsButton() +
+  (mode === 'speed' ? button('settings:speed', '', 'settings', '', 'Настроить скорочтение') : settingsButton()) +
   button('slim', '', 'layers', 'outline', 'Скрыть панели · H') +
   (mac ? '' : button('full', '', 'full', 'outline', 'Во весь экран · F11'))
 const recover = () => '<button id="recover" data-a="slim">Панели · H</button>'
@@ -1572,24 +1570,27 @@ function zoom(n) {
 }
 
 function speedReader() {
-  root.innerHTML = `<div class="deck">
+  root.innerHTML = `<div class="deck rs-deck">
  <div class="spread bookline"><div class="row">${button('back', '', 'back', '', 'Вернуться к тексту · Esc')}<b class="truncate">${esc(book.title)}</b></div>
- <div class="row"><span class="cap">Скорочтение</span>${button('chapter', 'Главы', 'menu') + button('bookmark', '', 'badge', '', 'Закладка') + (window.readerTools?.buttons?.() || '') + focusButtons()}</div></div>
- <div class="focusWord"><div class="context" id="before"></div>
- <button id="word" data-a="run" aria-label="Читать или приостановить"><span></span><b></b><span></span></button>
- <div class="context" id="after"></div></div>
+ <div class="row"><span class="cap">Скорочтение</span>${button('chapter', 'Главы', 'menu') + button('bookmark', '', 'badge', '', 'Закладка') + focusButtons()}</div></div>
+ <div class="rs-window">
+   <div id="word" class="rs-stage">${speedTools.template}</div>
+   <button id="rs-cue" hidden title="Продолжить"></button>
+ </div>
+ <div id="rs-preview" hidden aria-label="Выберите слово для перехода"></div>
  <div class="range">
+ <div id="rs-progress">
  <div class="spread"><b id="heading" class="truncate"></b><small id="where"></small></div>
+ <progress id="rs-chapter" aria-label="Прогресс в главе" max="1"></progress>
  <input type="range" min="0" max="${doc.body.length - 1}" id="seekWord" aria-label="Позиция в книге">
- <div class="row controls">${button('step:-1', '', 'back', 'outline', 'Предыдущее слово')}<button id="run" class="leader" data-a="run">${icon('play')}Читать</button>${button('step:1', '', 'next', 'outline', 'Следующее слово')}<i class="seam"></i>
- ${button('tempo:-20', '−', '', 'outline', 'Медленнее')}<span class="counter" id="tempo"></span>${button('tempo:20', '+', '', 'outline', 'Быстрее')}</div></div></div>${recover()}`
-  el('#seekWord').oninput = (e) => {
-    stop()
-    movePosition(+e.target.value)
-    showWord()
-    delayedSave()
-  }
-  showWord()
+ </div>
+ <div class="row controls">${button('sentence:-1', '‹‹', '', 'outline', 'Предыдущее предложение · ↑') +
+   button('step:-1', '', 'back', 'outline', 'Назад · ←')}<button id="run" class="leader" data-a="run"></button>${
+   button('step:1', '', 'next', 'outline', 'Дальше · →') +
+   button('sentence:1', '››', '', 'outline', 'Следующее предложение · ↓')}
+ <button id="rs-voice" data-a="rsvoice" title="Читать вслух локальным голосом" aria-label="Читать вслух">${icon('phones')}</button>
+ <i class="seam"></i>${button('tempo:-20', '−', '', 'outline', 'Медленнее')}<span class="counter" id="tempo"></span>${button('tempo:20', '+', '', 'outline', 'Быстрее')}</div></div></div>${recover()}`
+  speedTools.mount()
 }
 function markerEnd(text, start) {
   if (start && !/\n[ \t]*$/u.test(text.slice(Math.max(start - 80, 0), start))) return start
@@ -1597,85 +1598,8 @@ function markerEnd(text, start) {
   const marker = text.slice(start, start + 40).match(/^(?:[-*+•‣▪◦]|\d{1,6}[.)]|#{1,6})[ \t]+(?=\S)/u)
   return start + (marker?.[0].length || 0)
 }
-function showWord() {
-  const text = doc.body
-  while (at > 0 && !/\s/.test(text[at - 1]) && !/\s/.test(text[at])) at--
-  const re = /\S+/gu
-  re.lastIndex = at
-  let m = re.exec(text)
-  if (!m) {
-    const rest = text.trimEnd()
-    at = Math.max(0, rest.length - 1)
-    if (!rest) return
-    return showWord()
-  }
-  if (markerEnd(text, m.index) > m.index) m = re.exec(text)
-  at = m.index
-  end = window.readerTools?.wordEnd?.(text, at, re.lastIndex) ?? re.lastIndex
-  const v = Array.from(text.slice(at, end).replace(/\s+/gu, ' ')),
-    mid = end > re.lastIndex ? Math.floor(v.length / 2) : Math.min(6, Math.floor(v.length / 3))
-  const target = el('#word')
-  target.style.fontSize = 'min(82px,' + Math.min(6.6, 64 / (v.length - mid + 1)) + 'vw)'
-  target.children[0].textContent = v.slice(0, mid).join('')
-  target.children[1].textContent = v[mid]
-  target.children[2].textContent = v.slice(mid + 1).join('')
-  el('#before').textContent = text
-    .slice(Math.max(0, at - 150), at)
-    .trim()
-    .split(/\s+/)
-    .slice(-6)
-    .join(' ')
-  el('#after').textContent = text
-    .slice(end, end + 150)
-    .trim()
-    .split(/\s+/)
-    .slice(0, 6)
-    .join(' ')
-  el('#where').textContent = pct() + '%'
-  el('#heading').textContent = doc.chapters[chapter()][0]
-  el('#tempo').textContent = pref.wpm + ' сл/мин'
-  el('#seekWord').value = at
-}
-function step(n) {
-  if (n < 0) {
-    let i = at
-    while (i > 0 && /\s/.test(doc.body[i - 1])) i--
-    const prev = window.readerTools?.previousWord?.(doc.body, at) ?? wordStart(doc.body, i, 0)
-    movePosition(markerEnd(doc.body, prev) >= at && prev ? wordStart(doc.body, prev, 0) : prev)
-  } else {
-    while (end < doc.body.length && /\s/.test(doc.body[end])) end++
-    if (end >= doc.body.length) {
-      stop()
-      delayedSave()
-      notice('Конец книги')
-      return false
-    }
-    movePosition(end)
-  }
-  showWord()
-  if (!wordTimer) delayedSave()
-  else if (Date.now() - clock >= 4000) saveBook().catch(report)
-  return true
-}
 function run() {
-  if (wordTimer) {
-    window.readerTools?.pauseReading?.()
-    stop()
-    delayedSave()
-    return
-  }
-  window.readerTools?.resumeReading?.()
-  el('#run').innerHTML = icon('pause') + 'Пауза'
-  const advance = () => {
-    const factor = /[.!?…]$/.test(doc.body[end - 1]) ? 1.7 : /[,:;]$/.test(doc.body[end - 1]) ? 1.3 : 1
-    wordTimer = setTimeout(
-      () => {
-        if (step(1)) advance()
-      },
-      window.readerTools?.wordDelay?.(doc.body, at, end, pref.wpm) ?? (60000 * factor) / pref.wpm,
-    )
-  }
-  advance()
+  speedTools.run()
 }
 let sound = { tracks: [], folders: [], index: 0, rate: 100 },
   audio = new Audio(),
@@ -1985,6 +1909,7 @@ async function act(action) {
       theme()
       armPanels()
       if (mode === 'reader') fit()
+      if (mode === 'speed') speedTools.show()
       return
     case 'chapter':
       return dialog(
@@ -2041,6 +1966,7 @@ async function act(action) {
       historyPages = []
       theme()
       if (mode === 'reader') fit()
+      if (mode === 'speed') speedTools.show()
       return typography()
     case 'font':
       if (!doc.graphic) return typography()
@@ -2089,6 +2015,11 @@ async function act(action) {
     case 'next':
       return turn(a === 'next' ? 1 : -1)
     case 'speed':
+      if (!doc?.body || !['reader', 'speed'].includes(mode)) return
+      if (mode === 'reader') {
+        await speedTools.load()
+        if (arg != null && Number.isInteger(n)) movePosition(n)
+      }
       leaveMode()
       historyPages = []
       if (mode === 'speed') slim = false
@@ -2101,13 +2032,15 @@ async function act(action) {
       return run()
     case 'step':
       stop()
-      step(n)
-      return
+      return speedTools.step(n)
+    case 'sentence':
+      return speedTools.jump(n)
+    case 'rsjump':
+      return speedTools.seek(n)
+    case 'rsvoice':
+      return speedTools.toggleVoice()
     case 'tempo':
-      pref.wpm = Math.max(60, Math.min(1200, pref.wpm + n))
-      theme()
-      showWord()
-      return
+      return speedTools.tempo(n)
     case 'audio':
       await saveActive()
       loadAudio(await call('sound'))
@@ -2182,6 +2115,7 @@ document.onkeydown = (e) => {
     }
     return
   }
+  if (mode === 'speed' && speedTools.keydown(e)) return
   if ((e.metaKey || e.ctrlKey) && (e.code === 'Comma' || k === ',')) {
     e.preventDefault()
     return dispatch('prefs')
@@ -2271,7 +2205,8 @@ document.onkeydown = (e) => {
       ' ': 'next',
     }[k]
   else if (mode === 'speed')
-    a = { ' ': 'run', arrowleft: 'step:-1', arrowright: 'step:1', '+': 'tempo:20', '-': 'tempo:-20' }[k]
+    a = { ' ': 'run', arrowleft: 'step:-1', arrowright: 'step:1', arrowup: 'sentence:-1',
+      arrowdown: 'sentence:1', '+': 'tempo:20', '=': 'tempo:20', '-': 'tempo:-20' }[k]
   if (a) {
     e.preventDefault()
     dispatch(a)
@@ -2289,7 +2224,7 @@ const sizeValue = () => (doc.graphic ? graphicZoom * 10 : pref.zoom)
 document.addEventListener(
   'wheel',
   (e) => {
-    if (!gestureAllowed() || e.target.closest?.('input,select,dialog')) return
+    if (!gestureAllowed() || e.target.closest?.('input,select,dialog,#rs-preview')) return
     const dx = e.deltaX,
       dy = e.deltaY
     if (!pref.swipe && Math.abs(dx) > Math.abs(dy)) return
@@ -2363,6 +2298,7 @@ for (const name of ['gesturestart', 'gesturechange', 'gestureend']) {
   )
 }
 window.addEventListener('resize', () => {
+  if (mode === 'speed') speedTools.show()
   if (mode === 'reader') {
     scheduleFit()
     historyPages = []

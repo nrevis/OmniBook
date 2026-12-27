@@ -85,6 +85,20 @@ impl Session {
         }
     }
 
+    fn annotate(&mut self, text: &str, position: usize, edit: ui::Change) -> io::Result<()> {
+        if self.saved.is_none() {
+            self.store(text, position, false)?;
+        }
+        let mut result = Err(io::Error::other("Книга уже удалена"));
+        update(|rows| {
+            if let Some(book) = rows.iter_mut().find(|row| row.same(&self.book)) {
+                result = edit.apply(book, text).map(|()| book.marks.clone());
+            }
+        })?;
+        self.book.marks = result?;
+        Ok(())
+    }
+
     fn store(&mut self, text: &str, position: usize, mark: bool) -> io::Result<()> {
         if self.stale {
             return Err(io::Error::other(
@@ -123,6 +137,9 @@ impl Session {
                     kind: "desktop".into(),
                     ..Default::default()
                 });
+            }
+            if mark {
+                self.book.marks.clone_from(&b.marks);
             }
             next = Some(ReadingPoint::from(&*b));
         })?;
@@ -187,7 +204,8 @@ impl App {
                 let position =
                     omni_book_core::restore_position(&document.body, book.pos, &book.context);
                 let name = book.title();
-                let reader = ui::Reader::from_context(ctx, name.clone(), document, position);
+                let mut reader = ui::Reader::from_context(ctx, name.clone(), document, position);
+                reader.set_marks(&book.marks);
                 let session = Session::new(book, saved, position);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} · Rust")));
                 self.active = Some((session, reader));
@@ -216,7 +234,18 @@ impl eframe::App for App {
         }
         let mut choose = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
         if let Some((session, reader)) = &mut self.active {
+            if ctx.input(|i| i.viewport().close_requested()) && reader.block_close() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
             reader.show(ctx);
+            if let Some(change) = reader.take_change() {
+                let result = session.annotate(reader.text(), reader.position(), change);
+                if result.is_ok() {
+                    reader.set_marks(&session.book.marks);
+                }
+                reader.finish_change(result);
+                ctx.request_repaint();
+            }
             choose |= reader.take_open();
             let position = reader.position();
             let mark = reader.add_bookmark();
@@ -232,7 +261,10 @@ impl eframe::App for App {
             if mark || (dirty && !session.stale) {
                 if mark || session.last_change.elapsed() >= delay || !ctx.input(|i| i.focused) {
                     match session.store(reader.text(), position, mark) {
-                        Ok(()) if mark => reader.notice("Закладка сохранена".into()),
+                        Ok(()) if mark => {
+                            reader.set_marks(&session.book.marks);
+                            reader.notice("Закладка сохранена".into());
+                        }
                         Err(e) => {
                             session.last_change = Instant::now();
                             reader.notice(e.to_string())
@@ -269,7 +301,9 @@ impl eframe::App for App {
             ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
         };
         if let Some(path) = path {
-            self.open(ctx, Request::File(path));
+            if !self.active.as_mut().is_some_and(|(_, r)| r.block_close()) {
+                self.open(ctx, Request::File(path));
+            }
         }
         #[cfg(debug_assertions)]
         if std::env::var_os("OMNI_BOOK_READER_SMOKE").is_some() {
@@ -295,8 +329,8 @@ impl App {
         // time to upload thumbnails before capturing the test window.
         if self.capture.is_none() {
             if let Some((_, reader)) = &mut self.active {
-                let gallery = std::env::var("OMNI_BOOK_READER_SMOKE").as_deref() == Ok("gallery");
-                reader.prepare_snapshot(gallery);
+                let mode = std::env::var("OMNI_BOOK_READER_SMOKE").unwrap_or_default();
+                reader.prepare_snapshot(ctx, &mode);
             }
             self.capture = Some(Instant::now());
         }
@@ -363,9 +397,17 @@ fn main() -> eframe::Result {
     if let Some(python) = bundled_python() {
         std::env::set_var("TFIND_PREVIEW_PYTHON", python);
     }
+    let size = if cfg!(debug_assertions)
+        && std::env::var_os("OMNI_BOOK_READER_SMOKE").is_some()
+        && std::env::var_os("OMNI_BOOK_COMPACT").is_some()
+    {
+        [420., 320.]
+    } else {
+        [990., 760.]
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([990., 760.])
+            .with_inner_size(size)
             .with_min_inner_size([420., 320.]),
         ..Default::default()
     };

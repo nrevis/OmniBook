@@ -9,10 +9,17 @@ use std::ops::Range;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+#[path = "notes.rs"]
+mod notes;
 #[path = "pages.rs"]
 mod pages;
 #[path = "pictures.rs"]
 mod pictures;
+pub(crate) use notes::Change;
+#[path = "speed.rs"]
+mod speed;
+#[path = "typography.rs"]
+mod typography;
 
 const COLUMN: f32 = 730.0;
 const CHUNK: usize = 2048;
@@ -82,6 +89,45 @@ fn setup_font(ctx: &Context) {
         fallback.insert(0, "Georgia".into());
     }
     fonts.families.insert(serif(), fallback);
+    let jet = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default()
+            .join("Library/Fonts")
+    } else if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Windows\Fonts")
+    } else {
+        std::path::PathBuf::from("/usr/share/fonts/truetype/jetbrains-mono")
+    };
+    let system = if cfg!(target_os = "macos") {
+        "/System/Library/Fonts/Supplemental/Arial.ttf"
+    } else if cfg!(windows) {
+        r"C:\Windows\Fonts\segoeui.ttf"
+    } else {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    };
+    for (name, base, paths) in [
+        (
+            "JetBrains",
+            FontFamily::Monospace,
+            vec![
+                jet.join("JetBrainsMonoNerdFont-Regular.ttf"),
+                jet.join("JetBrainsMono-Regular.ttf"),
+            ],
+        ),
+        ("System", FontFamily::Proportional, vec![system.into()]),
+    ] {
+        let mut fallback = fonts.families[&base].clone();
+        if let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) {
+            fonts
+                .font_data
+                .insert(name.into(), egui::FontData::from_owned(bytes).into());
+            fallback.insert(0, name.into());
+        }
+        fonts
+            .families
+            .insert(FontFamily::Name(name.into()), fallback);
+    }
     ctx.set_fonts(fonts);
     ctx.request_repaint();
 }
@@ -92,65 +138,28 @@ struct Style {
     width: f32,
     serif: bool,
     spacing: f32,
+    typo: typography::Type,
 }
 
 struct LineGroup {
     block: Block,
     origin: Pos2,
     galley: Arc<Galley>,
+    source: Option<String>,
     // origin always points at text, including for slices of one paragraph.
     clip: Rect,
     picture_height: f32,
     height: f32,
 }
 
-impl Style {
-    fn shape(self, ctx: &Context, body: &str, block: Block) -> LineGroup {
-        let heading = block.role == Role::Heading;
-        let size = self.size * if heading { 1.32 } else { 1.0 };
-        let family = match block.role {
-            Role::Code | Role::Table => FontFamily::Monospace,
-            _ if self.serif => serif(),
-            _ => FontFamily::Proportional,
-        };
-        let indent = match block.role {
-            Role::Quote | Role::Verse => self.size,
-            _ => 0.0,
-        };
-        let mut job = egui::text::LayoutJob::simple(
-            body[block.range()].to_owned(),
-            FontId::new(size, family),
-            Color32::PLACEHOLDER,
-            self.width - indent,
-        );
-        job.sections[0].format.line_height = Some(size * self.spacing);
-        job.sections[0].format.valign = egui::Align::Center;
-        let galley = ctx.fonts(|f| f.layout_job(job));
-        let height = if block.role == Role::Blank {
-            self.size * 0.7
-        } else {
-            galley.size().y
-                + match block.role {
-                    Role::Heading => self.size * 0.75,
-                    Role::Verse | Role::Code => 0.0,
-                    _ => self.size * 0.32,
-                }
-        };
-        LineGroup {
-            block,
-            galley,
-            height,
-            origin: pos2(indent, 0.0),
-            clip: Rect::EVERYTHING,
-            picture_height: 0.0,
-        }
-    }
-}
-
 impl LineGroup {
+    fn text(&self) -> &str {
+        self.source.as_deref().unwrap_or_else(|| self.galley.text())
+    }
+
     fn byte(&self, p: Pos2) -> usize {
         let cursor = self.galley.cursor_from_pos(p - self.origin);
-        let text = self.galley.text();
+        let text = self.text();
         let offset = text
             .char_indices()
             .nth(cursor.ccursor.index)
@@ -159,7 +168,7 @@ impl LineGroup {
     }
 
     fn offset(&self, anchor: usize) -> f32 {
-        let text = self.galley.text();
+        let text = self.text();
         let relative = (anchor - self.block.start as usize).min(text.len());
         let mut column = text[..relative].chars().count();
         let mut y = 0.0;
@@ -184,7 +193,7 @@ impl LineGroup {
         if hi <= lo {
             return;
         }
-        let text = self.galley.text();
+        let text = self.text();
         let first = text[..lo - b.start].chars().count();
         let last = text[..hi - b.start].chars().count();
         let mut i = 0;
@@ -390,6 +399,8 @@ struct Appearance {
     size: f32,
     width: f32,
     spacing: f32,
+    #[serde(default)]
+    typo: typography::Type,
 }
 
 impl Appearance {
@@ -418,7 +429,9 @@ impl Appearance {
             size: 23.0,
             width: COLUMN,
             spacing: 1.48,
+            typo: Default::default(),
         });
+        out.typo.clean();
         out.width = out.width.clamp(340.0, 990.0);
         out.size = out.size.clamp(14.0, 42.0);
         out.spacing = out.spacing.clamp(1.15, 2.0);
@@ -444,6 +457,8 @@ pub struct Reader {
     viewport: Viewport,
     pages: pages::Pages,
     pictures: pictures::Pictures,
+    notes: notes::Notes,
+    speed: speed::Speed,
     geometry: Option<(View, usize, f32)>,
     wheel: Wheel,
     turn: i32,
@@ -481,6 +496,8 @@ impl Reader {
             title,
             blocks: blocks(&doc),
             pictures: pictures::Pictures::new(&doc),
+            notes: notes::Notes::default(),
+            speed: speed::Speed::default(),
             pages: pages::Pages::default(),
             geometry: None,
             wheel: Wheel::default(),
@@ -515,15 +532,68 @@ impl Reader {
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn prepare_snapshot(&mut self, gallery: bool) {
-        if gallery {
-            self.pictures.open(self.position);
+    pub(crate) fn prepare_snapshot(&mut self, ctx: &Context, mode: &str) {
+        match mode {
+            "gallery" => self.pictures.open(self.position),
+            "speed" | "speed-settings" => {
+                self.begin_speed(ctx);
+                if mode == "speed-settings" {
+                    self.speed.preview_settings();
+                }
+            }
+            "notes" => self.notes.open_list(),
+            "quote" => {
+                let pos = self.text().find("Утром").unwrap_or(0);
+                let len = self.text()[pos..]
+                    .find('\n')
+                    .unwrap_or(self.text().len() - pos);
+                self.selection = pos..pos + len;
+                self.annotate();
+            }
+            _ => {}
         }
     }
 
     #[cfg(debug_assertions)]
     pub(crate) fn image_count(&self) -> usize {
         self.doc.images.len()
+    }
+
+    pub(crate) fn set_marks(&mut self, marks: &[crate::Mark]) {
+        self.notes.set(marks, &self.doc.body);
+    }
+    pub(crate) fn block_close(&mut self) -> bool {
+        self.notes.block_close()
+    }
+    pub(crate) fn take_change(&mut self) -> Option<Change> {
+        self.notes.pending.take()
+    }
+    pub(crate) fn finish_change(&mut self, result: std::io::Result<()>) {
+        if result.is_ok() {
+            self.notice("Метки сохранены".into());
+            self.selection = 0..0;
+        }
+        self.notes.finish(result);
+    }
+    fn annotate(&mut self) {
+        let range = if self.selection.is_empty() {
+            self.position..self.position
+        } else {
+            self.selection.clone()
+        };
+        if let Err(message) = self.notes.begin(&self.doc.body, range) {
+            self.notice(message.into());
+        }
+    }
+
+    fn begin_speed(&mut self, ctx: &Context) {
+        self.finding = false;
+        if !self.selection.is_empty() {
+            self.position = self.selection.start;
+        }
+        self.selection = 0..0;
+        self.speed.start(ctx, &self.doc.body, self.position);
+        self.speed.document(&self.doc);
     }
 
     pub fn text(&self) -> &str {
@@ -670,17 +740,20 @@ impl Reader {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        let compact = ui.available_width() < 680.0;
+        let available = ui.available_width();
+        let narrow = available < 660.;
+        let compact = available < 885.;
         ui.spacing_mut().button_padding = vec2(9.0, 6.0);
         ui.spacing_mut().interact_size.y = 31.0;
         ui.style_mut()
             .text_styles
             .insert(egui::TextStyle::Button, FontId::proportional(14.5));
         ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        if ui
-            .button("Открыть")
-            .on_hover_text("Выбрать книгу · Ctrl/⌘ O")
-            .clicked()
+        if !narrow
+            && ui
+                .button("Открыть")
+                .on_hover_text("Выбрать книгу · Ctrl/⌘ O")
+                .clicked()
         {
             self.open = true;
         }
@@ -778,43 +851,97 @@ impl Reader {
         })
         .response
         .on_hover_text("Режим чтения · V / D");
+        if narrow {
+            ui.menu_button("Книга", |ui| {
+                if ui.button("Открыть…").clicked() {
+                    self.open = true;
+                    ui.close_menu();
+                }
+                if ui.button("Скорочтение · R").clicked() {
+                    self.begin_speed(ui.ctx());
+                    ui.close_menu();
+                }
+                if ui.button("Метки · M").clicked() {
+                    self.notes.open_list();
+                    ui.close_menu();
+                }
+                if ui.button("Добавить закладку").clicked() {
+                    self.bookmark = true;
+                    ui.close_menu();
+                }
+                if ui.button("Цитата или заметка · N").clicked() {
+                    self.annotate();
+                    ui.close_menu();
+                }
+            });
+        } else if ui
+            .button("Скорочтение")
+            .on_hover_text("С выделения или текущего места · R")
+            .clicked()
+        {
+            self.begin_speed(ui.ctx());
+        }
         let center = ui.max_rect().center();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.menu_button(RichText::new("Аа").size(17.0), |ui| {
-                ui.set_width(228.0);
-                ui.label("Текст");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.appearance.serif, true, "Книжный");
-                    ui.selectable_value(&mut self.appearance.serif, false, "Без засечек");
-                });
-                ui.add(
-                    egui::Slider::new(&mut self.appearance.size, 14.0..=42.0)
-                        .integer()
-                        .text("Размер"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.appearance.spacing, 1.15..=2.0)
-                        .fixed_decimals(2)
-                        .text("Интервал"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.appearance.width, 340.0..=990.0)
-                        .integer()
-                        .text("Ширина"),
-                );
-                ui.separator();
-                ui.checkbox(&mut self.appearance.dark, "Тёмная тема");
+                ui.set_width(255.);
+                egui::ScrollArea::vertical()
+                    .max_height((ui.ctx().screen_rect().height() - 88.).clamp(170., 465.))
+                    .show(ui, |ui| {
+                        ui.set_width(240.);
+                        ui.label("Текст");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.appearance.serif, true, "Книжный");
+                            ui.selectable_value(&mut self.appearance.serif, false, "Без засечек");
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut self.appearance.size, 14.0..=42.0)
+                                .integer()
+                                .text("Размер"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.appearance.spacing, 1.15..=2.0)
+                                .fixed_decimals(2)
+                                .text("Интервал"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.appearance.width, 340.0..=990.0)
+                                .integer()
+                                .text("Ширина"),
+                        );
+                        ui.separator();
+                        ui.checkbox(&mut self.appearance.dark, "Тёмная тема");
+                        self.appearance.typo.controls(ui);
+                    });
             });
-            if ui
-                .button(if compact {
-                    "☆"
+            if !narrow {
+                if ui
+                    .button("☆")
+                    .on_hover_text("Добавить закладку · Ctrl/⌘ D")
+                    .clicked()
+                {
+                    self.bookmark = true;
+                }
+                if !self.selection.is_empty() {
+                    if ui
+                        .button(RichText::new("Цитата").color(mode_color))
+                        .on_hover_text("Сохранить цитату · N")
+                        .clicked()
+                    {
+                        self.annotate();
+                    }
                 } else {
-                    "☆  Закладка"
-                })
-                .on_hover_text("Добавить закладку · Ctrl/⌘ D")
-                .clicked()
-            {
-                self.bookmark = true;
+                    ui.menu_button("Метки", |ui| {
+                        if ui.button("Все метки · M").clicked() {
+                            self.notes.open_list();
+                            ui.close_menu();
+                        }
+                        if ui.button("Добавить заметку · N").clicked() {
+                            self.annotate();
+                            ui.close_menu();
+                        }
+                    });
+                }
             }
             if ui
                 .selectable_label(self.finding, "Поиск")
@@ -935,6 +1062,18 @@ impl Reader {
         if ctx.wants_keyboard_input() {
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+            self.begin_speed(ctx);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::M)) {
+            self.notes.open_list();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::N)) {
+            self.annotate();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D)) {
             self.change_view(if self.appearance.view == View::Spread {
                 View::Page
@@ -1027,6 +1166,25 @@ impl Reader {
         }
         response.context_menu(|ui| {
             if ui
+                .button(if self.selection.is_empty() {
+                    "Заметка к месту · N"
+                } else {
+                    "Сохранить цитату · N"
+                })
+                .clicked()
+            {
+                self.annotate();
+                ui.close_menu();
+            }
+            if ui.button("Скорочтение · R").clicked() {
+                self.begin_speed(ui.ctx());
+                ui.close_menu();
+            }
+            if ui.button("Все метки · M").clicked() {
+                self.notes.open_list();
+                ui.close_menu();
+            }
+            if ui
                 .add_enabled(!self.selection.is_empty(), egui::Button::new("Скопировать"))
                 .clicked()
             {
@@ -1116,6 +1274,7 @@ impl Reader {
             width,
             size: self.appearance.size,
             spacing: self.appearance.spacing,
+            typo: self.appearance.typo,
             serif: self.appearance.serif && ctx.fonts(|f| f.families().contains(&serif())),
         };
         let geometry = (mode, columns.len(), rect.height());
@@ -1206,6 +1365,18 @@ impl Reader {
                     .paint(ui, &self.doc, g.block.start as usize, image, accent);
                 ui.set_clip_rect(clip);
             }
+            if let Some(idx) = self.notes.highlight(
+                &g,
+                &painter,
+                accent,
+                self.appearance.dark,
+                response.hover_pos(),
+            ) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if response.clicked() {
+                    self.notes.existing(idx);
+                }
+            }
             if self.finding {
                 let b = g.block.range();
                 let start = self.hits.partition_point(|h| h.end <= b.start);
@@ -1253,6 +1424,14 @@ impl Reader {
                     }
                 }
             }
+            if g.block.role == Role::Quote {
+                let x = g.clip.left() + 3.;
+                painter.vline(
+                    x,
+                    g.origin.y..=g.origin.y + g.galley.size().y,
+                    egui::Stroke::new(2_f32, accent.gamma_multiply(0.6)),
+                );
+            }
             let color = if g.block.role == Role::Heading {
                 accent
             } else {
@@ -1268,7 +1447,7 @@ impl Reader {
     }
 
     pub fn show(&mut self, ctx: &Context) {
-        if !self.pictures.is_open() {
+        if !self.pictures.is_open() && !self.speed.active() && !self.notes.active() {
             self.keys(ctx);
         }
         let (paper, panel, ink, accent) = if self.appearance.dark {
@@ -1293,6 +1472,29 @@ impl Reader {
                 egui::Visuals::light()
             });
         }
+        if self.speed.active() {
+            self.speed.show(
+                ctx,
+                &self.doc.body,
+                &mut self.position,
+                self.appearance.dark,
+            );
+            if !self.speed.active() {
+                self.go(self.position);
+                self.wheel = Wheel::default();
+                self.turn = 0;
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if self.notes.active() {
+            if let Some(at) = self.notes.show(ctx, paper, accent, &self.doc.body) {
+                self.back = Some(self.position);
+                self.selection = 0..0;
+                self.go(at);
+            }
+            return;
+        }
         if self.pictures.is_open() {
             self.pictures.show(ctx, &self.doc);
             return;
@@ -1308,6 +1510,9 @@ impl Reader {
                     ui.horizontal(|ui| self.search_bar(ui));
                 }
             });
+        if self.notes.active() || self.speed.active() {
+            ctx.request_repaint();
+        }
         self.save_appearance(ctx);
         egui::TopBottomPanel::bottom("progress")
             .frame(frame)
@@ -1339,6 +1544,9 @@ impl Reader {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(paper))
             .show(ctx, |ui| self.page(ui, accent, ink));
+        if self.notes.active() || self.speed.active() {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1363,6 +1571,7 @@ mod tests {
             size: 31.0,
             width: 910.0,
             spacing: 1.7,
+            typo: Default::default(),
         };
         reader.appearance = chosen;
         reader.save_appearance(&ctx);
@@ -1428,6 +1637,7 @@ mod tests {
                     width,
                     serif: false,
                     spacing: 1.45,
+                    typo: Default::default(),
                 };
                 let mut view = Viewport::default();
                 let mut prev = 0;
@@ -1469,7 +1679,7 @@ mod tests {
         });
     }
 
-    fn key(key: Key) -> egui::Event {
+    pub(super) fn key(key: Key) -> egui::Event {
         egui::Event::Key {
             key,
             physical_key: None,

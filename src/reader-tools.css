@@ -44,33 +44,6 @@ dialog .stack .toolcheck input {
 .sleepy {
   flex-wrap: wrap;
 }
-#app.speed-clean .focusWord .context {
-  visibility: hidden;
-}
-#app[data-guide='off'] #word::before,
-#app[data-guide='off'] #word::after {
-  display: none;
-}
-#app[data-guide='line'] #word::before,
-#app[data-guide='line'] #word::after {
-  width: 1px;
-  height: 100%;
-  opacity: 0.24;
-}
-#app[data-guide='brackets'] #word::before,
-#app[data-guide='brackets'] #word::after {
-  width: 0.56em;
-  left: calc(50% - 0.28em);
-  height: 0.16em;
-  border: 2px solid var(--ink);
-  background: transparent;
-}
-#app[data-guide='brackets'] #word::before {
-  border-bottom: 0;
-}
-#app[data-guide='brackets'] #word::after {
-  border-top: 0;
-}
 .tracklist summary {
   cursor: pointer;
   padding: 12px 4px;
@@ -80,6 +53,10 @@ dialog .stack .toolcheck input {
   width: 100%;
 }
 .save-quote {
+  border-radius: var(--round);
+  background: var(--panel);
+  padding: 3px;
+  gap: 4px;
   position: fixed;
   z-index: 20;
   box-shadow: 0 3px 14px #0003;
@@ -164,3 +141,271 @@ dialog .large-picture { max-height: 72vh; }
 #progress:has(#cancelImport:not([hidden])) { pointer-events: auto; }
 #cancelImport { display: block; margin: 8px 0 0 auto; color: var(--ink); }
 #cancelImport[hidden] { display: none; }
+
+/* The word, guide and highlight share one coordinate system in both views. */
+.rs-deck [hidden],
+dialog[data-settings='speed'] [hidden] {
+  display: none;
+}
+.rs-deck {
+  gap: clamp(6px, 2vh, 18px);
+  height: 100vh;
+  min-height: 340px;
+}
+.rs-window {
+  position: relative;
+  flex: 1;
+  min-height: 104px;
+}
+.rs-stage {
+  overflow: hidden;
+  position: relative;
+  isolation: isolate;
+  user-select: none;
+  -webkit-user-select: none;
+  border-radius: var(--round);
+}
+#word {
+  position: absolute;
+  inset: 0;
+}
+.rs-tokens,
+.rs-guide,
+.rs-band,
+.rs-next,
+.rs-sub {
+  position: absolute;
+  pointer-events: none;
+}
+.rs-tokens {
+  text-align: center;
+  transform-origin: left top;
+  width: max-content;
+}
+.rs-stage b,
+.rs-stage strong {
+  color: var(--rs-accent);
+  font-weight: inherit;
+}
+.rs-stage .rs-muted,
+.rs-stage .rs-next {
+  opacity: var(--rs-fade);
+}
+.rs-next {
+  white-space: nowrap;
+  transform: translateY(-50%);
+  right: 12px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, black 62%, transparent);
+  mask-image: linear-gradient(90deg, black 62%, transparent);
+}
+.rs-sub {
+  text-align: center;
+  font-size: clamp(13px, 1.8vw, 18px);
+  inset-inline: 5%;
+  opacity: max(0.65, var(--rs-fade));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rs-guide {
+  opacity: 0.65;
+  width: var(--rs-stroke);
+  transform: translateX(-50%);
+}
+.rs-guide::before,
+.rs-guide::after {
+  content: '';
+  position: absolute;
+  height: var(--rs-length);
+  width: 100%;
+  background: currentColor;
+}
+.rs-guide::before { bottom: 100% }
+.rs-guide::after { top: 100% }
+.rs-guide.rs-ticks:not([data-style='line'])::before,
+.rs-guide.rs-ticks:not([data-style='line'])::after,
+.rs-guide[data-style='brackets']::before,
+.rs-guide[data-style='brackets']::after {
+  left: 50%;
+  transform: translateX(-50%);
+  width: 16px;
+  border: 0 solid currentColor;
+  background: linear-gradient(currentColor, currentColor) no-repeat center / var(--rs-stroke) 100%;
+}
+.rs-guide.rs-ticks:not([data-style='line'])::before,
+.rs-guide[data-style='brackets']::before {
+  border-bottom-width: var(--rs-stroke);
+}
+.rs-guide.rs-ticks:not([data-style='line'])::after,
+.rs-guide[data-style='brackets']::after {
+  border-top-width: var(--rs-stroke);
+}
+.rs-guide[data-style='brackets']::before,
+.rs-guide[data-style='brackets']::after {
+  background: none;
+  border-inline-width: var(--rs-stroke);
+}
+.rs-band {
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--rs-accent);
+  border-radius: 6px;
+}
+#rs-cue {
+  background: var(--paper);
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  gap: 8px;
+  font-size: clamp(19px, 3vw, 36px);
+  overflow: hidden;
+}
+#rs-cue img {
+  min-height: 0;
+  max-height: 90%;
+  max-width: 100%;
+  object-fit: contain;
+}
+#rs-cue img + span { font-size: 15px }
+#rs-preview {
+  width: min(760px, 100%);
+  position: relative;
+  margin: 0 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  height: min(115px, 17vh);
+  flex: none;
+  text-align: center;
+  padding-inline: 5px;
+  scrollbar-width: thin;
+}
+#rs-preview.rs-running { visibility: hidden }
+#rs-preview button {
+  display: inline;
+  font: 16px/1.5 Georgia, serif;
+  padding: 0 2px;
+  border-radius: 4px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#rs-preview .rs-here {
+  color: var(--ink);
+  background: var(--tint);
+}
+#rs-progress #where {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+#rs-chapter {
+  width: 100%;
+  height: 4px;
+  accent-color: var(--ink);
+}
+#rs-progress input { margin: 6px 0 }
+.rs-deck .controls {
+  margin-top: 4px;
+  gap: clamp(4px, 0.9vw, 10px);
+}
+.rs-deck [data-a^='sentence'] {
+  font-size: 20px;
+  padding-block: 0;
+}
+.rs-deck #rs-voice.on {
+  color: var(--ink);
+  background: var(--tint);
+}
+.slim .rs-deck {
+  width: 100%;
+  padding: 0;
+  gap: 0;
+}
+.slim .rs-deck #word { border-radius: 0 }
+.slim .rs-deck .controls { margin: 5px auto }
+.slim .rs-deck .controls > :not(#run) { display: none }
+.slim .rs-deck .range { padding: 6px }
+dialog[data-settings='speed'] .setting-page .stack { padding-top: 0 }
+.rs-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex: none;
+  padding-top: 10px;
+  background: var(--panel);
+}
+#rs-demo {
+  height: clamp(86px, 17vh, 135px);
+  border: 1px solid var(--line);
+}
+.rs-tabs {
+  display: flex;
+  gap: 3px;
+  flex-wrap: wrap;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+dialog .stack .rs-tabs button {
+  padding: 6px 8px;
+  font-size: 13px;
+  font-weight: 500;
+  border-radius: 7px;
+}
+dialog .stack .rs-tabs button.on {
+  color: var(--ink);
+  background: var(--tint);
+}
+.rs-options { padding-top: 2px }
+.rs-options label:has(:disabled) { opacity: 0.52 }
+.rs-options label { cursor: pointer }
+.rs-range {
+  display: grid;
+  align-items: center;
+  gap: 10px;
+  grid-template-columns: minmax(0, 0.9fr) minmax(64px, 1fr) 68px;
+  min-height: 39px;
+  font-size: 14px;
+}
+dialog .stack .rs-range input {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  accent-color: var(--ink);
+}
+.rs-range output {
+  text-align: right;
+  font-size: 13px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+dialog .stack .rs-options input[type='color'] {
+  width: 76px;
+  height: 30px;
+  padding: 1px;
+  margin: 0;
+}
+@media (max-width: 690px), (max-height: 520px) {
+  .rs-deck .controls button { min-height: 32px; padding: 4px 8px }
+  .rs-deck .controls #run { min-width: 90px }
+  .rs-deck .controls .seam { display: none }
+  .rs-deck .bookline .cap { display: none }
+  .rs-deck .bookline .row { gap: 5px }
+  .rs-deck #rs-progress .spread { gap: 6px }
+  .rs-deck #rs-progress small { font-size: 12px }
+  .rs-deck .controls .counter { min-width: 80px }
+  .rs-range { font-size: 13px }
+  dialog .stack .rs-tabs button { padding: 5px }
+}
+@media (max-width: 580px) {
+  .rs-range {
+    grid-template-columns: minmax(0, 1fr) 68px;
+    gap: 1px;
+    margin-block: 10px;
+  }
+  .rs-range input { grid-column: span 2; grid-row: 2 }
+}
+@media (max-height: 440px) {
+  .rs-head { position: static }
+}

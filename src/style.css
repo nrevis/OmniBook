@@ -585,69 +585,6 @@ main.c .tabs button.on {
   border-right: 1px solid var(--line);
   margin: 0 10px;
 }
-.focusWord {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 26px;
-  width: 100%;
-  padding-block: 24px;
-}
-.focusWord .context {
-  color: var(--muted);
-  max-width: 90%;
-  font:
-    clamp(16px, 1.8vw, 23px) / 1.4 Georgia,
-    serif;
-  height: 1.5em;
-  overflow: hidden;
-}
-
-#word {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
-  width: min(800px, 100%);
-  position: relative;
-  font-size: clamp(27px, 6.6vw, 82px);
-  font-weight: 600;
-  letter-spacing: -0.04em;
-  align-items: center;
-  padding: 0;
-  height: 2.08em;
-  border-block: 1px solid var(--line);
-  border-radius: 0;
-}
-#word:hover {
-  background: none;
-}
-#word:before,
-#word:after {
-  content: '';
-  position: absolute;
-  left: 50%;
-  height: 0.3em;
-  width: 2px;
-  background: var(--ink);
-}
-#word:before {
-  top: 0;
-}
-#word:after {
-  bottom: 0;
-}
-#word span {
-  min-width: 0;
-}
-#word span:first-child {
-  text-align: right;
-}
-#word span:last-child {
-  text-align: left;
-}
-#word b {
-  color: var(--ink);
-}
 .listenPane {
   width: min(865px, 100%);
   margin: auto;
@@ -731,15 +668,8 @@ main.c .tabs button.on {
   .listenPane .tagline {
     margin-bottom: 14px;
   }
-  .focusWord {
-    gap: 18px;
-    padding: 2px;
-  }
   .deck .range .row {
     gap: 6px;
-  }
-  .focusWord .context {
-    max-width: 100%;
   }
   .deck .controls .counter {
     min-width: 80px;
@@ -997,21 +927,6 @@ aside nav button span {
   min-height: 100vh;
   padding: 22px 0;
 }
-#word {
-  gap: 0;
-}
-#word span:first-child {
-  text-align: right;
-}
-#word span:last-child {
-  text-align: left;
-}
-#word b {
-  min-width: 0;
-}
-.deck .context {
-  font-family: Georgia, serif;
-}
 .deck .controls {
   flex-wrap: wrap;
 }
@@ -1101,10 +1016,6 @@ aside nav button span {
   }
   .listenPane .tagline {
     margin-bottom: 5px;
-  }
-  .focusWord {
-    gap: 8px;
-    padding: 4px;
   }
   .deck .range {
     padding: 5px;

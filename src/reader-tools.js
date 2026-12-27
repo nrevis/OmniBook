@@ -2,29 +2,19 @@
 ;(() => {
   const stateKey = 'omni-book-reading-tools'
   const options = {
-    words: 1,
-    pauses: true,
-    difficult: false,
-    warmup: false,
-    rewind: false,
-    context: true,
-    guide: 'ticks',
     rate: 1,
     voice: '',
     chapterStop: false,
   }
   try {
     const saved = JSON.parse(localStorage.getItem(stateKey) || '{}')
-    if ([1, 2, 3, 4, 5].includes(saved.words)) options.words = saved.words
-    if (['ticks', 'line', 'brackets', 'off'].includes(saved.guide)) options.guide = saved.guide
     if (typeof saved.voice === 'string') options.voice = saved.voice
     if (Number.isFinite(saved.rate) && saved.rate >= 0.5 && saved.rate <= 2) options.rate = saved.rate
-    for (const key of ['pauses', 'context', 'chapterStop', 'difficult', 'warmup', 'rewind'])
-      if (typeof saved[key] === 'boolean') options[key] = saved[key]
+    if (typeof saved.chapterStop === 'boolean') options.chapterStop = saved.chapterStop
   } catch {}
   function storeOptions() {
     try {
-      localStorage.setItem(stateKey, JSON.stringify(options))
+      localStorage.setItem(stateKey, JSON.stringify({...JSON.parse(localStorage.getItem(stateKey) || '{}'), ...options}))
     } catch {
       notice('Настройки действуют до закрытия окна')
     }
@@ -64,114 +54,6 @@
     '</select></label>'
   const get = (name) => el('#opt-' + name)
   const panels = (content) => '<section class="toolset">' + content + '</section>'
-  const isEnd = (str) => /[.!?…][»”’"')\]]*$/u.test(str)
-  // Keep groups within the same sentence and paragraph. Work only on this group.
-  function wordEnd(text, start, end) {
-    const re = /[^\S\r\n]+(\S+)/uy
-    for (let n = 1; n < options.words && !isEnd(text.slice(start, end)); n++) {
-      re.lastIndex = end
-      if (!re.test(text)) break
-      end = re.lastIndex
-    }
-    return end
-  }
-  function previousWord(text, start) {
-    let i = start
-    for (let n = 0; n < options.words && i > 0; n++) {
-      let p = i
-      while (p && /\s/u.test(text[p - 1])) p--
-      const end = p
-      while (p && !/\s/u.test(text[p - 1])) p--
-      if (n && (isEnd(text.slice(p, end)) || text.slice(end, i).includes('\n'))) break
-      i = p
-    }
-    return i
-  }
-  // Rewind only on resuming the very same phrase, never after seeking.
-  let pausedAt, startedAt
-  function pauseReading() {
-    pausedAt = { at, doc, time: performance.now() }
-  }
-  function resumeReading() {
-    startedAt = performance.now()
-    if (options.rewind && pausedAt?.doc === doc && pausedAt.at === at && startedAt - pausedAt.time >= 10000) {
-      movePosition(previousWord(doc.body, at))
-      showWord()
-    }
-    pausedAt = null
-  }
-  function wordDelay(text, start, end, wpm) {
-    const phrase = text.slice(start, end)
-    const n = Math.max(1, phrase.split(/\s+/u).length)
-    const pause = !options.pauses ? 0 : isEnd(phrase) ? 0.7 : /[,:;—]$/u.test(phrase) ? 0.3 : 0
-    const difficult = options.difficult && /(?:\p{L}{10,}|\d{4,})/u.test(phrase) ? 0.6 : 0
-    const ramp = options.warmup && startedAt != null
-      ? 0.6 + 0.4 * Math.min(1, (performance.now() - startedAt) / 10000)
-      : 1
-    return (60000 * (n + pause + difficult)) / (wpm * ramp)
-  }
-  function guide() {
-    root.dataset.guide = options.guide
-    root.classList.toggle('speed-clean', !options.context)
-  }
-  function speedSettings(tab = false) {
-    const words = [
-      [1, 'По одному слову'],
-      [2, 'По два слова'],
-      [3, 'По три слова'],
-      [4, 'По четыре слова'],
-      [5, 'По пять слов'],
-    ]
-    const show = tab ? (heading, html) => settingsWindow('speed', heading, html) : dialog
-    show(
-      'Скорочтение',
-      panels(
-        (tab
-          ? '<label class="wpm-control">Темп<input id="wpmControl" type="range" min="60" max="1200" step="10" value="' +
-            pref.wpm + '"><output></output></label>'
-          : '') +
-          selectTool('words', 'Размер фразы', words, options.words) +
-          selectTool(
-            'guide',
-            'Направляющая',
-            [
-              ['ticks', 'Метки'],
-              ['line', 'Линия'],
-              ['brackets', 'Скобки'],
-              ['off', 'Без направляющей'],
-            ],
-            options.guide,
-          ) +
-          check('context', 'Текст до и после фразы', options.context) +
-          check('pauses', 'Паузы на знаках препинания', options.pauses) +
-          check('difficult', 'Замедляться на длинных словах и числах', options.difficult) +
-          check('warmup', 'Плавный разгон в течение 10 секунд', options.warmup) +
-          check('rewind', 'Повторять предыдущую фразу после паузы от 10 секунд', options.rewind) +
-          (tab ? '' : cmd('speed-save', 'Применить', '', true)),
-      ),
-    )
-    if (tab) {
-      const rate = el('#wpmControl')
-      rate.oninput = () => {
-        rate.nextElementSibling.value = rate.value + ' сл/мин'
-      }
-      rate.oninput()
-      el('dialog .toolset').onchange = () => {
-        pref.wpm = Number(rate.value)
-        theme()
-        saveSpeed()
-      }
-    }
-  }
-  function saveSpeed() {
-    for (const key of ['difficult', 'warmup', 'rewind', 'context', 'pauses'])
-      options[key] = get(key).checked
-    options.words = Number(get('words').value)
-    options.guide = get('guide').value
-    storeOptions()
-    guide()
-    if (mode === 'speed') showWord()
-  }
   function adjacent(direction) {
     const { index, tracks, order, allTracks } = sound
     if (!tracks[index] || Math.abs(direction) !== 1) return -1
@@ -295,10 +177,10 @@
     if (start == null || stop == null || start >= stop || stop - start > 8000) return
     quote = { at: start, end: stop, id: book.id }
     const rect = r.getBoundingClientRect()
-    bubble = document.createElement('button')
-    bubble.className = 'on save-quote'
-    bubble.textContent = 'Сохранить цитату'
-    bubble.dataset.a = 'tool:quote'
+    bubble = document.createElement('div')
+    bubble.className = 'row save-quote'
+    bubble.innerHTML = cmd('quote', 'Сохранить цитату', '', true) +
+      button('speed:' + start, 'Скорочтение', 'tempo', '', 'Начать с выделенного слова')
     bubble.addEventListener('pointerdown', (e) => e.preventDefault())
     el('main').append(bubble)
     const y = rect.top >= 56 ? rect.top - bubble.offsetHeight - 4 : rect.bottom + 4
@@ -458,7 +340,7 @@
   }
   function more() {
     if (mode === 'audio') return audioSettings()
-    if (mode === 'speed') return speedSettings()
+    if (mode === 'speed') return speedTools.settings()
     const info = [book.fmt.toUpperCase(), pct() + '%', stamp(book.time || 0)].join(' · ')
     const refs = (doc.links || []).filter(([from]) => from >= at && from < end)
     dialog(
@@ -633,6 +515,7 @@
         leaveMode()
         await saveActive()
         if (book !== currentBook || mode !== 'reader') return
+        await speedTools.load()
         await call('launchReader', { id: currentBook.id })
         if (book !== currentBook || mode !== 'reader') return
         clearTimeout(saver)
@@ -672,7 +555,7 @@
         return notice(allTracks ? 'Вся очередь' : 'Только текущая папка')
       }
       case 'speed-save':
-        return saveSpeed()
+        return speedTools.save()
       case 'pdf': {
         if (book.fmt !== 'pdf') return
         stopVoice()
@@ -704,20 +587,13 @@
       mode === 'audio' ? 'Порядок и таймер сна' : mode === 'speed' ? 'Настроить скорочтение' : 'В книге'
     return button('tool:menu', '', 'tools', 'outline', label)
   }
-  guide()
   window.readerTools = {
     buttons,
     act,
     queue,
-    speedSettings,
-    wordEnd,
-    previousWord,
-    wordDelay,
-    pauseReading,
-    resumeReading,
     adjacent,
     leaving() {
-      pausedAt = startedAt = null
+      speedTools.leave()
       observer?.disconnect()
       for (const key of quoteOverlays) CSS.highlights.delete(key)
       quoteOverlays.clear()

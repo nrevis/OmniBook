@@ -174,7 +174,7 @@ impl Rows<'_> {
         if at <= start || self.count() == 1 {
             return 0;
         }
-        let text = self.0.galley.text();
+        let text = self.0.text();
         let mut chars = text[..byte_boundary(text, at - start)].chars().count();
         for (index, row) in self.0.galley.rows.iter().enumerate() {
             if chars < row.glyphs.len() {
@@ -190,7 +190,7 @@ impl Rows<'_> {
             .iter()
             .map(|r| r.glyphs.len())
             .sum();
-        let text = self.0.galley.text();
+        let text = self.0.text();
         self.0.block.start as usize
             + text
                 .char_indices()
@@ -311,6 +311,21 @@ fn column(
                 }
             }
         }
+        // A single line at either edge of a leaf is distracting. Never
+        // reject the first piece on an empty page, even in a tiny window.
+        if max_height > space && matches!(block.role, Role::Text | Role::Quote | Role::List) {
+            if end - first == 1 && !pieces.is_empty() && max_height <= height {
+                break;
+            }
+            if end - first >= 3 {
+                if reverse && first == 1 {
+                    first += 1;
+                }
+                if !reverse && end + 1 == rows.count() {
+                    end -= 1;
+                }
+            }
+        }
         let used = rows.height(first, end);
         if !pieces.is_empty() && used > space {
             break;
@@ -361,6 +376,7 @@ mod tests {
             width,
             size: 21.0,
             spacing: 1.4,
+            typo: Default::default(),
             serif: false,
         }
     }
@@ -371,10 +387,10 @@ mod tests {
         let mut text = String::new();
         for group in &spread.groups {
             if group.block.role == Role::Blank {
-                text.push_str(group.galley.text());
+                text.push_str(group.text());
                 continue;
             }
-            let mut chars = group.galley.text().chars();
+            let mut chars = group.text().chars();
             for row in &group.galley.rows {
                 let y = group.origin.y + row.rect.center().y;
                 let fragment = chars.by_ref().take(row.glyphs.len());
