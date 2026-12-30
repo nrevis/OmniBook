@@ -456,7 +456,13 @@ impl Speed {
         });
     }
 
-    fn top(&mut self, ui: &mut Ui, body: &str, now: f64) {
+    fn top(
+        &mut self,
+        ui: &mut Ui,
+        body: &str,
+        now: f64,
+        timer: &mut super::sleep_timer::SleepTimer,
+    ) {
         Self::controls(ui);
         let wide = ui.available_width() >= 620.;
         ui.horizontal_wrapped(|ui| {
@@ -489,6 +495,7 @@ impl Speed {
                 self.pause(now);
                 self.edit_roles = true;
             }
+            timer.menu(ui);
             if ui
                 .button(if wide {
                     "Скрыть панели"
@@ -732,7 +739,21 @@ impl Speed {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &Context, body: &str, position: &mut usize, dark: bool) {
+    pub(super) fn sleep(&mut self, ctx: &Context) {
+        self.pause(ctx.input(|i| i.time));
+        self.held = None;
+        self.status = Some("Таймер сна · чтение приостановлено".into());
+        ctx.request_repaint();
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        body: &str,
+        position: &mut usize,
+        dark: bool,
+        timer: &mut super::sleep_timer::SleepTimer,
+    ) {
         if !self.visible {
             return;
         }
@@ -747,7 +768,14 @@ impl Speed {
                 return;
             }
         }
-        self.keys(ctx, body, now);
+        if self.panel.is_none() {
+            if let Some(message) = timer.shortcut(ctx) {
+                self.status = Some(message);
+            }
+        }
+        if !ctx.memory(|m| m.any_popup_open()) {
+            self.keys(ctx, body, now);
+        }
         if !self.visible {
             return;
         }
@@ -762,7 +790,7 @@ impl Speed {
         if !self.immersive {
             egui::TopBottomPanel::top("speed-top")
                 .frame(frame)
-                .show(ctx, |ui| self.top(ui, body, now));
+                .show(ctx, |ui| self.top(ui, body, now, timer));
             egui::TopBottomPanel::bottom("speed-bottom")
                 .frame(frame)
                 .show(ctx, |ui| self.bottom(ui, body, now));
@@ -1262,8 +1290,36 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| speed.show(ctx, body, pos, false));
+        let _ = ctx.run(input, |ctx| {
+            speed.show(ctx, body, pos, false, &mut Default::default())
+        });
     }
+    #[test]
+    fn sleep_stops_pending_start_and_keeps_the_current_word() {
+        let ctx = Context::default();
+        let mut speed = Speed::default();
+        speed.start(&ctx, "Тихий вечер", 0);
+        speed.started = Some(0.);
+        speed.pending_tap = Some(0.1);
+        let focus = speed.focus.clone();
+        let _ = ctx.run(Default::default(), |ctx| speed.sleep(ctx));
+        assert!(speed.started.is_none() && speed.pending_tap.is_none());
+        assert_eq!(speed.focus, focus);
+        assert!(speed.active());
+    }
+
+    #[test]
+    fn heading_markers_share_a_fixation_without_consuming_the_next_line() {
+        let body = "# Утро\n  ### Ночь\n#\nТекст # номер";
+        assert_eq!(&body[cursor::word(body, 0).unwrap()], "# Утро");
+        let offset = body.find("###").unwrap();
+        assert_eq!(&body[cursor::word(body, offset).unwrap()], "### Ночь");
+        for offset in [body.find("#\n").unwrap(), body.rfind('#').unwrap()] {
+            assert_eq!(&body[cursor::word(body, offset).unwrap()], "#");
+        }
+        assert_eq!(cursor::pivot(&["#", "Утро"]).0, 1);
+    }
+
     #[test]
     fn dialogue_dash_never_occupies_its_own_fixation() {
         let s = "— Добрый вечер!\n—\nУтро";

@@ -9,6 +9,8 @@ pub mod android {
 }
 #[path = "core/voices.rs"]
 pub mod dialogue;
+#[path = "core/source_identity.rs"]
+pub mod source_identity;
 #[path = "core/source_paths.rs"]
 pub mod source_paths;
 
@@ -66,6 +68,9 @@ fn identity(b: &Book) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
     (&b.path, &b.member).hash(&mut h);
+    if !b.content_hash.is_empty() {
+        b.content_hash.hash(&mut h);
+    }
     format!("{:016x}", h.finish())
 }
 

@@ -232,11 +232,17 @@ fn count(body: &str, pos: usize, p: &Prefs) -> usize {
     target.clamp(2, 7)
 }
 
-/// A standalone dialogue dash is punctuation attached to the following
+/// Keep a dialogue dash or a Markdown heading marker with the first
 /// word. Never borrow the start of the next paragraph for it.
 pub(super) fn word(body: &str, pos: usize) -> Option<Range<usize>> {
     let mut s = token(body, pos)?;
-    if matches!(&body[s.clone()], "—" | "–" | "-" | "«" | "“" | "„") && !newline(body, s.end)
+    let prefix = &body[s.clone()];
+    let heading = prefix.len() <= 6 && prefix.bytes().all(|b| b == b'#') && {
+        let before = &body[..s.start];
+        let line = before.trim_end_matches(' ');
+        before.len() - line.len() <= 3 && (line.is_empty() || line.ends_with('\n'))
+    };
+    if (heading || matches!(prefix, "—" | "–" | "-" | "«" | "“" | "„")) && !newline(body, s.end)
     {
         if let Some(next) = token(body, s.end) {
             s.end = next.end;

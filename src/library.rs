@@ -215,13 +215,14 @@ impl Library {
                     return Err(cancelled());
                 }
                 let mut count = 0;
-                let list = if added.is_empty() && r.relinked.is_empty() {
+                let list = if !r.has_changes() {
                     library()?
                 } else {
                     update(|list| {
-                        count = merge_import(list, added, &r.relinked);
+                        count = merge_import(list, added, &r);
                     })?
                 };
+                let notice = r.notice(count);
                 sources()?.add(r.roots)?;
                 let open = single.and_then(|path| {
                     let mut matches = list.iter().filter(|b| b.path == path);
@@ -230,17 +231,7 @@ impl Library {
                 });
                 let mut v = self.list()?;
                 v["auto"] = json!(open);
-                v["notice"] = json!(format!(
-                    "Добавлено {count} · совпадений {} · пропущено {}  {}",
-                    r.duplicate, r.skipped, r.error
-                ));
-                if !r.relinked.is_empty() {
-                    v["notice"] = json!(format!(
-                        "{} · обновлено путей {}",
-                        v["notice"].as_str().unwrap_or_default(),
-                        r.relinked.len()
-                    ));
-                }
+                v["notice"] = json!(notice);
                 return Ok(v);
             }
         }

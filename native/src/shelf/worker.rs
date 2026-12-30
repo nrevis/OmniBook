@@ -207,21 +207,12 @@ fn run(job: Job, state: &AtomicU8, send: impl Fn(Event)) -> io::Result<Snapshot>
                 .map_err(|_| cancelled())?;
             send(Event::Stage(0, 0, "Сохранение библиотеки".into()));
             let mut count = 0;
-            let books = if new.is_empty() && report.relinked.is_empty() {
+            let books = if !report.has_changes() {
                 catalog::library()?
             } else {
-                catalog::update(|list| count = catalog::merge_import(list, new, &report.relinked))?
+                catalog::update(|list| count = catalog::merge_import(list, new, &report))?
             };
-            notice = format!(
-                "Добавлено {count} · совпадений {} · пропущено {}",
-                report.duplicate, report.skipped
-            );
-            if !report.relinked.is_empty() {
-                notice.push_str(&format!(" · обновлено путей {}", report.relinked.len()));
-            }
-            if !report.error.is_empty() {
-                notice.push_str(&format!(" · {}", report.error));
-            }
+            notice = report.notice(count);
             if let Err(e) = roots.add(report.roots) {
                 notice.push_str(&format!(" · не удалось подключить папки: {e}"));
             }

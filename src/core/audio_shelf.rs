@@ -1,8 +1,7 @@
 //! Local media queue, natural ordering and atomic updates shared by both interfaces.
+use super::source_identity::{identify, Identity};
 use super::*;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::Read;
 use std::time::Instant;
 pub const MAX_FILES: usize = 5000;
 pub fn supported(path: &Path) -> bool {
@@ -88,78 +87,6 @@ pub fn collect(paths: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
     files.sort_by(|a, b| natural(a, b));
     (files, skipped)
 }
-// Cache only a complete read of a stable regular file. Including Unix inode
-// and change time invalidates the cache for e.g. a same-size copy preserving mtime.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Stamp {
-    size: u64,
-    modified: (u64, u32),
-    #[cfg(unix)]
-    #[serde(default)]
-    unix: (u64, u64, i64, i64),
-}
-impl Stamp {
-    fn read(meta: fs::Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        if !meta.is_file() {
-            return None;
-        }
-        let modified = meta
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        Some(Self {
-            size: meta.len(),
-            modified: (modified.as_secs(), modified.subsec_nanos()),
-            #[cfg(unix)]
-            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-        })
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Identity {
-    stamp: Stamp,
-    hash: String,
-}
-fn identify(
-    path: &Path,
-    cached: Option<&Identity>,
-    buffer: &mut [u8],
-    mut keep_going: impl FnMut() -> bool,
-) -> Option<Identity> {
-    let stamp = Stamp::read(path.symlink_metadata().ok()?)?;
-    if let Some(hit) = cached.filter(|entry| entry.stamp == stamp) {
-        return Some(hit.clone());
-    }
-    let mut file = fs::File::open(path).ok()?;
-    let mut digest = Sha256::new();
-    let mut bytes = 0;
-    loop {
-        if !keep_going() {
-            return None;
-        }
-        let n = file.read(buffer).ok()?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&buffer[..n]);
-        bytes += n as u64;
-    }
-    if bytes != stamp.size
-        || Stamp::read(file.metadata().ok()?)? != stamp
-        || Stamp::read(path.symlink_metadata().ok()?)? != stamp
-    {
-        return None;
-    }
-    Some(Identity {
-        stamp,
-        hash: format!("{:x}", digest.finalize()),
-    })
-}
-
 pub struct Scanner {
     known: Vec<PathBuf>,
     cached: BTreeMap<PathBuf, Identity>,

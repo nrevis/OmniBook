@@ -18,6 +18,8 @@ mod pages;
 #[path = "pictures.rs"]
 mod pictures;
 pub(crate) use notes::Change;
+#[path = "sleep_timer.rs"]
+mod sleep_timer;
 #[path = "speed.rs"]
 mod speed;
 #[path = "typography.rs"]
@@ -461,6 +463,7 @@ pub struct Reader {
     pictures: pictures::Pictures,
     notes: notes::Notes,
     speed: speed::Speed,
+    timer: sleep_timer::SleepTimer,
     dialogues: dialogues::Dialogues,
     to_shelf: bool,
     geometry: Option<(View, usize, f32)>,
@@ -502,6 +505,7 @@ impl Reader {
             pictures: pictures::Pictures::new(&doc),
             notes: notes::Notes::default(),
             speed: speed::Speed::default(),
+            timer: Default::default(),
             dialogues: Default::default(),
             to_shelf: false,
             pages: pages::Pages::default(),
@@ -1055,6 +1059,7 @@ impl Reader {
                 }
             }
         }
+        self.timer.menu(ui);
         let w = (ui.available_width() * 0.34).min(255.0);
         ui.allocate_ui(vec2(w, 24.0), |ui| {
             ui.add(egui::Label::new(RichText::new(label).size(14.0).color(accent)).truncate())
@@ -1098,6 +1103,9 @@ impl Reader {
             self.bookmark = true;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if ctx.memory(|m| m.any_popup_open()) {
+                return;
+            }
             if self.finding {
                 self.finding = false;
             } else if !self.selection.is_empty() {
@@ -1522,11 +1530,26 @@ impl Reader {
     }
 
     pub fn show(&mut self, ctx: &Context) {
+        if self.timer.expired(ctx) {
+            if self.dialogues.playing() {
+                self.dialogues.pause();
+            } else if self.dialogues.open() {
+                self.dialogues.stop();
+            }
+            if self.speed.active() {
+                self.speed.sleep(ctx);
+            } else {
+                self.notice("Таймер сна · чтение приостановлено".into());
+            }
+        }
         if !self.pictures.is_open()
             && !self.speed.active()
             && !self.notes.active()
             && !self.dialogues.open()
         {
+            if let Some(message) = self.timer.shortcut(ctx) {
+                self.notice(message);
+            }
             self.keys(ctx);
         }
         let (paper, panel, ink, accent) = if self.appearance.dark {
@@ -1564,6 +1587,7 @@ impl Reader {
                 &self.doc.body,
                 &mut self.position,
                 self.appearance.dark,
+                &mut self.timer,
             );
             if std::mem::take(&mut self.speed.edit_roles) {
                 self.speed.release_script();

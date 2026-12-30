@@ -1,6 +1,6 @@
 use super::*;
 use omni_book_core::formats;
-use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::collections::{hash_map::DefaultHasher, HashSet};
 use std::hash::{Hash, Hasher};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -8,6 +8,9 @@ use std::sync::{
     Arc,
 };
 use std::time::Instant;
+
+#[path = "editions.rs"]
+mod editions;
 
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -72,6 +75,13 @@ pub struct Book {
     pub graphic_total: u32,
     pub context: String,
     pub fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_stamp: Option<source_identity::Stamp>,
+    // Flat history of reading data, never copies of the original book bytes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) previous_editions: Vec<Book>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cover_id: Option<u64>,
 }
 impl Book {
     pub fn new(path: PathBuf) -> Self {
@@ -86,9 +96,6 @@ impl Book {
             page: 1,
             ..Default::default()
         }
-    }
-    pub fn same(&self, b: &Self) -> bool {
-        self.path == b.path && self.member == b.member
     }
     pub fn file(&self) -> &Path {
         if self.member.is_empty() {
@@ -133,15 +140,21 @@ impl Book {
             .unwrap_or(0)
             .min(100)
     }
-    pub fn cover(&self) -> Option<PathBuf> {
+    fn cover_key(&self) -> u64 {
+        if let Some(key) = self.cover_id {
+            return key;
+        }
         let mut h = DefaultHasher::new();
         self.path.hash(&mut h);
         self.member.hash(&mut h);
+        h.finish()
+    }
+    pub fn cover(&self) -> Option<PathBuf> {
         Some(
             state_path()?
                 .parent()?
                 .join("covers")
-                .join(format!("{:016x}.png", h.finish())),
+                .join(format!("{:016x}.png", self.cover_key())),
         )
     }
     pub fn can_text(&self) -> bool {
@@ -264,11 +277,41 @@ pub(super) fn update_library(
     Ok((books, folders))
 }
 pub fn remember(book: &Book) -> io::Result<()> {
+    let mut stale = false;
     update(|books| {
-        books.retain(|b| !b.same(book));
-        books.insert(0, book.clone())
-    })
-    .map(drop)
+        let mut next = book.clone();
+        if let Some(i) = books.iter().position(|b| b.same_source(book)) {
+            if !books[i].same(book) {
+                stale = true;
+                return;
+            }
+            // A concurrent scan may have learned the digest or retained
+            // another edition while the reader had this book open.
+            let mut current = books.remove(i);
+            next.previous_editions = std::mem::take(&mut current.previous_editions);
+            if current.source_stamp.is_some() {
+                next.source_stamp = current.source_stamp;
+                next.content_hash = current.content_hash;
+                next.fingerprint = current.fingerprint;
+                next.cover_id = current.cover_id;
+            }
+        } else if book.source_stamp.is_some()
+            && books
+                .iter()
+                .any(|b| b.content_hash == book.content_hash && b.format() == book.format())
+            && !book.path.is_file()
+        {
+            stale = true;
+            return;
+        }
+        books.insert(0, next)
+    })?;
+    if stale {
+        return Err(io::Error::other(
+            "Книга перемещена или заменена. Откройте её заново.",
+        ));
+    }
+    Ok(())
 }
 type SourceParagraph = (String, bool, Vec<(String, String)>);
 #[derive(Default, Deserialize)]
@@ -433,13 +476,16 @@ pub fn cache_cover(dest: &Path, source: &Path) -> io::Result<()> {
     Ok(())
 }
 pub fn resolve(b: &Book, dir: &Path) -> Result<PathBuf, String> {
-    if b.member.is_empty() {
-        return Ok(b.path.clone());
-    }
-    let path = dir.join(format!("entry.{}", b.format()));
-    if !path.is_file() {
-        helper(b, "unpack", dir)?;
-    }
+    let path = if b.member.is_empty() {
+        b.path.clone()
+    } else {
+        let path = dir.join(format!("entry.{}", b.format()));
+        if !path.is_file() {
+            helper(b, "unpack", dir)?;
+        }
+        path
+    };
+    b.check_edition(&path)?;
     Ok(path)
 }
 
@@ -448,34 +494,42 @@ pub struct Report {
     pub roots: Vec<PathBuf>,
     pub added: usize,
     pub duplicate: usize,
-    pub relinked: Vec<Relink>,
+    pub relinked: usize,
+    pub editions: usize,
+    pub ambiguous: usize,
+    changes: editions::Changes,
     pub skipped: usize,
     pub error: String,
 }
-// Renames are discovered off the UI thread. Only move a catalog entry if
-// a missing file and one new file in the same folder match unambiguously.
-// Do not replace metadata or notes from a concurrent reading session.
-pub struct Relink {
-    old: PathBuf,
-    new: PathBuf,
-    fingerprint: String,
+impl Report {
+    pub fn has_changes(&self) -> bool {
+        self.added != 0 || !self.changes.is_empty()
+    }
+
+    pub fn notice(&self, added: usize) -> String {
+        let mut text = format!("Добавлено {added}");
+        if self.editions > 0 {
+            text.push_str(&format!(" · смена издания {}", self.editions));
+        }
+        if self.relinked > 0 {
+            text.push_str(&format!(" · обновлено путей {}", self.relinked));
+        }
+        if self.ambiguous > 0 {
+            text.push_str(" · несколько копий, добавьте нужный файл отдельно");
+        }
+        text.push_str(&format!(
+            " · совпадений {} · пропущено {}",
+            self.duplicate, self.skipped
+        ));
+        if !self.error.is_empty() {
+            text.push_str(&format!(" · {}", self.error));
+        }
+        text
+    }
 }
 
-pub fn merge_import(list: &mut Vec<Book>, added: Vec<Book>, links: &[Relink]) -> usize {
-    let identity = |b: &Book| (b.path.clone(), b.member.clone());
-    let mut known = list.iter().map(identity).collect::<HashSet<_>>();
-    let by_old: HashMap<_, _> = links.iter().map(|l| (&l.old, l)).collect();
-    for b in list.iter_mut().filter(|b| b.member.is_empty()) {
-        if let Some(link) = by_old.get(&b.path) {
-            if link.fingerprint == b.fingerprint && known.insert((link.new.clone(), String::new()))
-            {
-                b.path.clone_from(&link.new);
-            }
-        }
-    }
-    let before = list.len();
-    list.extend(added.into_iter().filter(|b| known.insert(identity(b))));
-    list.len() - before
+pub fn merge_import(list: &mut Vec<Book>, added: Vec<Book>, report: &Report) -> usize {
+    report.changes.merge(list, added)
 }
 
 pub enum Progress {
@@ -496,27 +550,9 @@ impl Import {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
-        let mut seen: HashSet<_> = known
-            .iter()
-            .map(|b| (b.path.clone(), b.member.clone()))
-            .collect();
-        let mut hashes: HashSet<_> = known
-            .iter()
-            .filter(|b| !b.fingerprint.is_empty())
-            .map(|b| b.fingerprint.clone())
-            .collect();
-        let mut originals = HashMap::new();
-        for b in known
-            .iter()
-            .filter(|b| b.member.is_empty() && !b.fingerprint.is_empty())
-        {
-            originals
-                .entry(b.fingerprint.clone())
-                .and_modify(|candidate| *candidate = None)
-                .or_insert_with(|| Some(b.path.clone()));
-        }
+        let mut seen = HashSet::new();
+        let mut index = editions::Index::new(known);
         std::thread::spawn(move || {
-            let mut matches: HashMap<String, Option<PathBuf>> = HashMap::new();
             let mut queue = paths
                 .into_iter()
                 .map(|p| (p, PathBuf::new(), 0))
@@ -615,7 +651,7 @@ impl Import {
                     let mut b = src.clone();
                     b.member = member;
                     b.text = b.only_text();
-                    if !seen.insert((b.path.clone(), b.member.clone())) {
+                    if !seen.insert((b.path.clone(), b.member.clone())) || index.unchanged(&b) {
                         report.duplicate += 1;
                         continue;
                     }
@@ -648,7 +684,8 @@ impl Import {
                         if i == 0 && tx.send(Progress::Scanning(0, total, b.title())).is_err() {
                             return vec![];
                         }
-                        batch.push((i, scope.spawn(move || prepare(b))));
+                        let flag = &flag;
+                        batch.push((i, scope.spawn(move || prepare(b, flag))));
                     }
                     batch
                         .into_iter()
@@ -662,44 +699,11 @@ impl Import {
                     }
                     match result {
                         None => report.skipped += 1,
-                        Some(b)
-                            if !b.fingerprint.is_empty()
-                                && !hashes.insert(b.fingerprint.clone()) =>
-                        {
-                            if b.member.is_empty() && originals.contains_key(&b.fingerprint) {
-                                matches
-                                    .entry(b.fingerprint)
-                                    .and_modify(|candidate| *candidate = None)
-                                    .or_insert(Some(b.path));
-                            }
-                            report.duplicate += 1
-                        }
-                        Some(b) => books.push(b),
+                        Some(b) => index.record(b, &mut books, &mut report),
                     }
                 }
             }
-            for (fingerprint, next) in matches {
-                if flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                let (Some(Some(old)), Some(new)) = (originals.remove(&fingerprint), next) else {
-                    continue;
-                };
-                if old.parent() != new.parent()
-                    || ext(&old) != ext(&new)
-                    || !fs::symlink_metadata(&old)
-                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                    || !fs::symlink_metadata(&new).is_ok_and(|m| m.is_file())
-                {
-                    continue;
-                }
-                report.relinked.push(Relink {
-                    old,
-                    new,
-                    fingerprint,
-                });
-                report.duplicate -= 1;
-            }
+            index.finish(&mut books, &mut report, &flag);
             report.added = books.len();
             let _ = tx.send(Progress::Done(books, report));
         });
@@ -707,32 +711,30 @@ impl Import {
     }
 }
 
-fn prepare(mut b: Book) -> Option<Book> {
+fn prepare(mut b: Book, flag: &AtomicBool) -> Option<Book> {
+    let stamp = source_identity::Stamp::at(&b.path)?;
     let dir = if b.only_text() && b.member.is_empty() {
         None
     } else {
         Some(tempfile::tempdir().ok()?)
     };
     let path = if let Some(dir) = &dir {
-        if !b.only_text() {
-            if let Ok(data) = helper(&b, "info", dir.path()) {
-                b.info = data.info;
-                b.publisher = data.publisher;
-                b.language = data.language;
-                b.year = data.year;
-                b.description = data.description;
-            }
-        }
         resolve(&b, dir.path()).ok()?
     } else {
         b.path.clone()
     };
-    if fs::metadata(&path).is_ok_and(|m| m.len() <= 16 * 1024 * 1024) {
-        if let Ok(data) = fs::read(&path) {
-            let mut h = DefaultHasher::new();
-            data.hash(&mut h);
-            b.fingerprint = format!("{}-{:x}", data.len(), h.finish());
+    b.identify_file(&path, flag)?;
+    if let Some(dir) = dir.filter(|_| !b.only_text()) {
+        if let Ok(data) = helper(&b, "info", dir.path()) {
+            b.info = data.info;
+            b.publisher = data.publisher;
+            b.language = data.language;
+            b.year = data.year;
+            b.description = data.description;
         }
+    }
+    if source_identity::Stamp::at(&b.path)? != stamp {
+        return None;
     }
     if !b.source_folder.is_empty() {
         b.folders.push(b.source_folder.clone())
@@ -775,23 +777,23 @@ mod import_tests {
         });
         fs::copy(&a, &b).unwrap();
         let mut list = vec![original.clone()];
-        assert!(scan(&list).1.relinked.is_empty());
+        assert_eq!(scan(&list).1.relinked, 0);
         fs::rename(&a, &c).unwrap();
-        assert!(scan(&list).1.relinked.is_empty());
+        assert_eq!(scan(&list).1.relinked, 0);
         fs::remove_file(&b).unwrap();
         let (added, r) = scan(&list);
         assert!(added.is_empty());
-        assert_eq!((r.relinked.len(), r.duplicate), (1, 0));
+        assert_eq!((r.relinked, r.duplicate), (1, 0));
         list[0].pos = 9;
-        merge_import(&mut list, added, &r.relinked);
+        merge_import(&mut list, added, &r);
         assert_eq!(list[0].pos, 9);
         assert_eq!(list[0].path, fs::canonicalize(c).unwrap());
         assert_eq!(list[0].marks[0].comment, "Море");
         original.fingerprint = "different edition".into();
         let mut stale = vec![original];
-        merge_import(&mut stale, vec![], &r.relinked);
+        merge_import(&mut stale, vec![], &r);
         assert_eq!(stale[0].path, initial_path);
-        assert!(scan(&stale).1.relinked.is_empty());
+        assert_eq!(scan(&stale).1.relinked, 0);
     }
     #[test]
     fn progress_counts_processed_books_including_duplicates() {

@@ -56,6 +56,10 @@ fn load(request: Request) -> Result<Loaded, String> {
     }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = resolve(&book, dir.path())?;
+    if !existing {
+        book.identify_file(&file, &std::sync::atomic::AtomicBool::new(false))
+            .ok_or("Не удалось проверить файл книги")?;
+    }
     let text = content::read_with_media(&book, &file, dir.path(), |_| None, true)?;
     if !existing {
         book.info = text.info.clone();
@@ -135,8 +139,13 @@ impl Session {
         let mut next = None;
         let elapsed = self.last_save.elapsed().as_secs().min(300);
         update(|rows| {
-            let b = match rows.iter_mut().find(|b| b.same(&self.book)) {
-                Some(row) if self.saved.as_ref() == Some(&ReadingPoint::from(&*row)) => row,
+            let b = match rows.iter_mut().find(|b| b.same_source(&self.book)) {
+                Some(row)
+                    if row.same(&self.book)
+                        && self.saved.as_ref() == Some(&ReadingPoint::from(&*row)) =>
+                {
+                    row
+                }
                 None if self.saved.is_none() => {
                     rows.push(self.book.clone());
                     rows.last_mut().unwrap()
